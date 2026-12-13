@@ -1,0 +1,6 @@
+[server]
+# full-side recordings are far above Streamlit's 200 MB default
+maxUploadSize = 2000
+
+[theme]
+base = "dark"
