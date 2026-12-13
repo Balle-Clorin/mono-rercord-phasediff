@@ -23,6 +23,11 @@ the two groove-wall contact points are w apart across the stylus.  A horizontal
 tracking error d rotates that axis, displacing the contact points by w*sin(d)
 ALONG the groove, so the channels read the same modulation w*sin(d)/v apart in
 time (v = groove speed at that radius).  Hence sin(d) = lead * v / w.
+Sign: the geometric error is drawn with the textbook sign (positive beyond the outer
+null, negative between the nulls, positive inside the inner null) and a positive
+error is taken to mean R leads.  That coupling was set from measured data, it is
+not derived from first principles: the geometry fit's k must come out positive.
+If it is negative, tick "Reverse geometry sign" (left-hand arm, swapped wiring).
 Radius vs time is taken as linear between the two radii you enter (constant
 groove pitch).  Optional: the tonearm geometry curve is overlaid and
 measured = offset + k * geometric is fitted.
@@ -92,8 +97,9 @@ def gcc_delay(f, pxy, coh, fs, fmin, fmax, maxlag):
 
 def arm_geometry(r_mm, L, D, beta_deg):
     """Pivoted-arm horizontal tracking error (right-hand pivot, record CCW).
-    Returns (error [deg] signed as 'positive = R lags', textbook error [deg]).
-    The app negates the first value so that positive = R leads."""
+    Returns (error [deg], textbook error [deg]); both have the textbook sign:
+    positive beyond the outer null, negative between the nulls, positive inside
+    the inner null."""
     r = np.asarray(r_mm, float)
     beta = np.radians(beta_deg)
     x = (r ** 2 + D ** 2 - L ** 2) / (2 * D)
@@ -117,8 +123,11 @@ def arm_geometry(r_mm, L, D, beta_deg):
 
 
 def geo_error(r_mm, P):
-    """Geometric tracking error, positive = R leads."""
-    return -arm_geometry(r_mm, P["eff_length"], P["pivot_spindle"], P["offset_angle"])[0]
+    """Geometric tracking error in the textbook sign, which is taken to mean R leads
+    (see module docstring). 'Reverse geometry sign' flips it for a left-hand arm
+    or swapped channel wiring."""
+    sign = -1.0 if P.get("flip_geo") else 1.0
+    return sign * arm_geometry(r_mm, P["eff_length"], P["pivot_spindle"], P["offset_angle"])[0]
 
 
 def analyse(path, P, progress=None):
@@ -258,6 +267,8 @@ def make_fig(res, P, fname):
     x.axhline(0, color=GRID, lw=1.4)
     style(x, "Time R − L  (positive = R leads)", "time (s)", "µs")
     x.invert_xaxis()
+    if P.get("ylim_time"):
+        x.set_ylim(*P["ylim_time"])
 
     x = ax[0][1]
     for fc, c in zip(BANDS, BAND_COLORS):
@@ -272,6 +283,8 @@ def make_fig(res, P, fname):
     x.invert_xaxis()
     lo, hi = x.get_xlim()
     x.set_xlim(lo, hi - 0.05 * abs(lo - hi))
+    if P.get("ylim_phase"):
+        x.set_ylim(*P["ylim_phase"])
 
     if spec is not None:
         f, ph, coh = spec
@@ -298,6 +311,8 @@ def make_fig(res, P, fname):
         axt.text(rr[0], g[0], " arm geometry", color=FG, fontsize=BASE_FONT - 3, va="center")
     axt.axhline(0, color=GRID, lw=1.4)
     axt.set_xlim(60, 150)
+    if P.get("ylim_track"):
+        axt.set_ylim(*P["ylim_track"])
     style(axt, "Horizontal tracking error vs groove radius  (positive = R leads)",
           "groove radius (mm)", "degrees")
 
@@ -334,6 +349,15 @@ def main():
     st.caption(f"{SCRIPT_NAME}  ·  app.py REV{REV}  ·  L/R time, phase and horizontal tracking "
                f"error from a mono test record  ·  R − L, positive = R leads")
 
+    def yrange(label, lo, hi, key):
+        """Optional fixed Y range for one plot; returns (min, max) or None for auto."""
+        if not st.checkbox(f"Fixed Y range: {label}", key=key + "_on"):
+            return None
+        c1, c2 = st.columns(2)
+        a = c1.number_input("min", value=lo, step=0.5, key=key + "_lo")
+        b = c2.number_input("max", value=hi, step=0.5, key=key + "_hi")
+        return (a, b) if b > a else None
+
     with st.sidebar:
         st.header("Record")
         rpm_choice = st.selectbox("Speed", ["33.33 rpm", "45 rpm", "78 rpm", "custom"])
@@ -367,12 +391,20 @@ def main():
         eff_len = st.number_input("Effective length (mm)", 150.0, 400.0, 239.39, 0.01)
         p2s = st.number_input("Pivot to spindle (mm)", 150.0, 400.0, 222.10, 0.01)
         beta = st.number_input("Offset angle (deg)", 0.0, 40.0, 22.98, 0.01)
+        flip_geo = st.checkbox("Reverse geometry sign",
+                               help="Tick if the fitted scale k comes out negative "
+                                    "(left-hand arm, swapped channel wiring).")
+        st.header("Plot Y ranges")
+        ylim_track = yrange("tracking error (deg)", -5.0, 5.0, "yt")
+        ylim_time = yrange("time R − L (µs)", -10.0, 10.0, "ytm")
+        ylim_phase = yrange("band phase (deg)", -10.0, 10.0, "yph")
 
     P = dict(rpm=rpm, r_outer=r_outer, r_inner=r_inner, t_outer=t_outer, t_inner=t_inner,
              block=block, start=start, end=end, contact_width_um=contact_w,
              static_offset_us=static_off, fmin=fmin, fmax=fmax, min_coh=min_coh,
              silence_db=silence_db, max_lag_us=max_lag, use_arm=use_arm,
-             eff_length=eff_len, pivot_spindle=p2s, offset_angle=beta)
+             eff_length=eff_len, pivot_spindle=p2s, offset_angle=beta, flip_geo=flip_geo,
+             ylim_track=ylim_track, ylim_time=ylim_time, ylim_phase=ylim_phase)
 
     up = st.file_uploader("Stereo recording of a MONO record (WAV or FLAC)", type=["wav", "flac"])
     with st.expander("Method and limits"):
@@ -394,8 +426,12 @@ def main():
             "**Radius vs time** is assumed linear between the two radii you enter (constant groove "
             "pitch). Real records vary the pitch with the programme, so the radius can be off by a "
             "millimetre or two.\n\n"
-            "**Geometry sign.** Derived for a right-hand pivot and a record turning counter-clockwise. "
-            "A very small angle gives a very small delay: 5° at r = 100 mm is only about 6 µs.")
+            "**Geometry sign.** The tracking error is drawn with the textbook sign (positive beyond "
+            "the outer null, negative between the nulls, positive inside the inner null), and a "
+            "positive error is taken to mean R leads. This coupling was set from measured data and "
+            "is not derived from first principles. The fitted scale k should be positive; if it is "
+            "negative, tick *Reverse geometry sign*. A very small angle gives a very small delay: "
+            "5° at r = 100 mm is only about 6 µs.")
 
     if up is None:
         st.info("Upload a stereo recording of a mono record, enter the groove radius at the "
