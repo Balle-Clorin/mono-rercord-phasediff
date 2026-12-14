@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Mono record: L/R channel timing, phase and horizontal tracking error  (Streamlit)
 
@@ -11,12 +10,21 @@ Sign convention (everything is R minus L, positive = R LEADS):
     tracking error = same sign as time and phase      positive -> R leads
     for a pure time offset:  phase = +360 * f * time
 
-Method: per block, Welch cross-spectrum (Hann, 50 % overlap, 8192 points).
-  * time:   coherence-weighted PHAT cross-correlation, 16x upsampled, parabolic peak
-  * phase:  band-summed cross-spectrum in octave bands 250 Hz ... 8 kHz
-  * level:  R/L power ratio
-The file is read block by block with soundfile, so a 30 minute 48 kHz side needs
-only a few tens of MB of working memory for the audio.
+Automatic estimator (no mode switch: music, pink noise or a single tone):
+per block, Welch cross-spectrum of L and R (Hann, 50 % overlap, 8192 points).
+  1. coarse time: GCC with maximum-likelihood weights g2/(1-g2) (g2 = coherence),
+     searched within +-max-lag, parabolic peak;
+  2. fine time: weighted least-squares fit of the residual phase vs frequency through
+     the origin, each bin weighted by 2*n_eff*g2/(1-g2) (inverse phase variance).
+     Bins with a strong, coherent signal dominate, noise-only bins count for almost
+     nothing, so a single tone, pink noise or music all give one estimate.
+  The same weights give the estimate's standard error sigma, and a block is only
+  accepted if its sigma is below --max-sigma and its signal match is above --min-coh.
+  3. phase per octave band (time plot) and per third-octave band (record average).
+A pure tone is unambiguous only within half a period (+-500 us at 1 kHz, +-159 us at
+3.15 kHz); tones above about 5 kHz are not reliable.
+The file is read block by block with soundfile, so a 30 minute 48 kHz side needs only
+a few tens of MB of working memory for the audio.
 
 Tracking error model (experimental, see the "Method and limits" box in the app):
 the two groove-wall contact points are w apart across the stylus.  A horizontal
@@ -48,10 +56,11 @@ from scipy import signal
 
 # ---------------------------------------------------------------- constants
 SCRIPT_NAME = "mono_lp_channel_timing"
-REV = 1
+REV = 2
 APP_NAME = "Mono record channel timing"
 BASE_FONT = 13
 BANDS = [250, 500, 1000, 2000, 4000, 8000]          # octave band centres, Hz
+THIRDS = 1000.0 * 10 ** (np.arange(-13, 13) / 10)   # third-octave centres 50 Hz ... 15.8 kHz
 NPERSEG = 8192
 UP = 16                                             # cross-correlation upsampling
 
@@ -69,30 +78,55 @@ def csd_block(l, r, fs):
     return f, pxy, pxx, pyy
 
 
-def coherence(pxy, pxx, pyy):
-    return np.abs(pxy) ** 2 / np.maximum(pxx * pyy, 1e-30)
+def band_phase(f, pxy, pxx, pyy, fc, half_width):
+    """Phase R-L (deg, positive = R leads) and signal match of one band."""
+    bm = (f >= fc / half_width) & (f < fc * half_width)
+    if not np.any(bm):
+        return np.nan, 0.0
+    sxy, sxx, syy = np.sum(pxy[bm]), np.sum(pxx[bm]), np.sum(pyy[bm])
+    return float(np.degrees(np.angle(sxy))), float(np.abs(sxy) ** 2 / max(sxx * syy, 1e-30))
 
 
-def gcc_delay(f, pxy, coh, fs, fmin, fmax, maxlag):
-    """Delay t_R - t_L in seconds (positive = R later). Caller flips sign."""
-    m = (f >= fmin) & (f <= fmax)
-    w = np.zeros_like(pxy)
-    w[m] = coh[m] * pxy[m] / np.maximum(np.abs(pxy[m]), 1e-30)
+def estimate_lead(f, pxy, pxx, pyy, fs, n_seg, P):
+    """Time lead of R over L (positive = R earlier) from one block's cross-spectrum.
+    Works for music, noise and a single tone; returns (lead_s, sigma_s, signal_match, level_db)."""
+    m = (f >= P["fmin"]) & (f <= P["fmax"])
+    g2 = np.clip(np.abs(pxy) ** 2 / np.maximum(pxx * pyy, 1e-30), 0.0, 0.9995)
+    amp = (pxx * pyy) ** 0.5                                # level weighting: a bin that stands out
+    logA = np.log(np.maximum(amp, 1e-30))                   # from its spectral neighbourhood (a tone,
+    cs = np.concatenate([[0.0], np.cumsum(logA)])           # a strong partial) outvotes broadband
+    ii = np.arange(len(f))                                  # coherent junk (clicks, harmonics), while a
+    hh = np.maximum(3, (0.25 * ii).astype(int))             # smooth music spectrum stays unweighted
+    lo_, hi_ = np.clip(ii - hh, 0, len(f) - 1), np.clip(ii + hh, 0, len(f) - 1)
+    amp = np.exp(P.get("amp_exp", 1.0) * (logA - (cs[hi_ + 1] - cs[lo_]) / (hi_ - lo_ + 1)))
+    ml = g2 / (1.0 - g2) * amp                                   # maximum-likelihood weight
+    # 1. coarse: GCC with ML weights, unit-magnitude phase, searched within +-max-lag
+    C = np.where(m, ml, 0.0) * pxy / np.maximum(np.abs(pxy), 1e-30)
     n = NPERSEG * UP
     spec = np.zeros(n // 2 + 1, dtype=complex)
-    spec[: len(w)] = w
+    spec[: len(C)] = C
     cc = np.fft.irfft(spec, n=n)
-    fs_up = fs * UP
-    k = int(maxlag * fs_up)
+    k = int(P["max_lag_us"] * 1e-6 * fs * UP)
     idx = np.arange(-k, k + 1)
     seg = cc[idx % n]
-    i = int(np.argmax(seg))
+    i = int(np.argmax(seg * (1.0 - 0.02 * np.abs(idx) / max(k, 1))))   # tiny prior to zero lag
     off = 0.0
-    if 0 < i < len(seg) - 1:                         # parabolic refinement
-        a, b, c = seg[i - 1], seg[i], seg[i + 1]
-        den = a - 2 * b + c
-        off = 0.5 * (a - c) / den if den != 0 else 0.0
-    return (idx[i] + off) / fs_up
+    if 0 < i < len(seg) - 1:
+        a_, b_, c_ = seg[i - 1], seg[i], seg[i + 1]
+        den = a_ - 2 * b_ + c_
+        off = 0.5 * (a_ - c_) / den if den != 0 else 0.0
+    tau0 = ((idx[i] + off) / (fs * UP)) * -1.0             # GCC gives t_R - t_L; lead = -that
+    # 2. fine: weighted LS of the residual phase vs frequency through the origin
+    wi = 2.0 * 0.75 * n_seg * g2 / (1.0 - g2) * amp              # inverse phase variance per bin
+    d = np.angle(pxy * np.exp(-2j * np.pi * f * tau0))
+    den = np.sum(wi[m] * f[m] ** 2)
+    if den <= 0:
+        return np.nan, np.inf, 0.0, np.nan
+    lead = tau0 + float(np.sum(wi[m] * d[m] * f[m]) / (2 * np.pi * den))
+    sigma = 1.0 / (2 * np.pi * np.sqrt(den))
+    match = float(np.sum(pxx[m] * g2[m]) / max(np.sum(pxx[m]), 1e-30))
+    level = float(10 * np.log10(max(np.sum(pyy[m]), 1e-30) / max(np.sum(pxx[m]), 1e-30)))
+    return lead, float(sigma), match, level
 
 
 def arm_geometry(r_mm, L, D, beta_deg):
@@ -122,6 +156,14 @@ def arm_geometry(r_mm, L, D, beta_deg):
     return np.degrees(best[1]), np.degrees(alpha)
 
 
+def arm_nulls(L, D, beta_deg):
+    """Groove radii (mm) where the textbook tracking error is zero."""
+    r = np.linspace(40, 160, 2401)
+    a = arm_geometry(r, L, D, beta_deg)[1]
+    idx = np.where(np.sign(a[:-1]) * np.sign(a[1:]) < 0)[0]
+    return [float(r[i] - a[i] * (r[i + 1] - r[i]) / (a[i + 1] - a[i])) for i in idx]
+
+
 def geo_error(r_mm, P):
     """Geometric tracking error in the textbook sign, which is taken to mean R leads
     (see module docstring). 'Reverse geometry sign' flips it for a left-hand arm
@@ -143,7 +185,7 @@ def analyse(path, P, progress=None):
         if nb < 1:
             raise ValueError("Analysed span is shorter than one block.")
         rows, acc_xy, acc_xx, acc_yy, f_axis = [], 0, 0, 0, None
-        maxlag = P["max_lag_us"] * 1e-6
+        n_seg = 1 + (n - NPERSEG) // (NPERSEG // 2)
         for b in range(nb):
             fh.seek(i0 + b * n)
             d = fh.read(n, dtype="float64", always_2d=True)
@@ -156,21 +198,14 @@ def analyse(path, P, progress=None):
                 continue
             f, pxy, pxx, pyy = csd_block(l, r, fs)
             f_axis = f
-            coh = coherence(pxy, pxx, pyy)
-            m = (f >= P["fmin"]) & (f <= P["fmax"])
-            coh_bb = float(np.sum(coh[m] * pxx[m]) / np.sum(pxx[m]))
+            lead, sigma, match, level = estimate_lead(f, pxy, pxx, pyy, fs, n_seg, P)
+            ok = (match >= P["min_match"]) and np.isfinite(sigma) and (sigma * 1e6 <= P["max_sigma_us"])
             row = {"time_s": P["start"] + (b + 0.5) * P["block"], "level_dbfs": rms_db,
-                   "coh": coh_bb,
-                   "level_R_minus_L_db": 10 * np.log10(np.sum(pyy[m]) / np.sum(pxx[m]))}
-            ok = coh_bb >= P["min_coh"]
-            # positive = R leads (sign flipped from t_R - t_L)
-            row["time_lead_us"] = (-gcc_delay(f, pxy, coh, fs, P["fmin"], P["fmax"], maxlag) * 1e6
-                                   if ok else np.nan)
+                   "coh": match, "level_R_minus_L_db": level,
+                   "time_lead_us": lead * 1e6 if ok else np.nan, "sigma_us": sigma * 1e6}
             for fc in BANDS:
-                bm = (f >= fc / np.sqrt(2)) & (f < fc * np.sqrt(2))
-                bc = float(np.sum(coh[bm] * pxx[bm]) / np.sum(pxx[bm])) if np.any(bm) else 0.0
-                row[f"phase_{fc}"] = (np.degrees(np.angle(np.sum(pxy[bm])))
-                                      if bc >= P["min_coh"] else np.nan)
+                ph, bc = band_phase(f, pxy, pxx, pyy, fc, np.sqrt(2))
+                row[f"phase_{fc}"] = ph if bc >= P["min_coh"] else np.nan
             rows.append(row)
             if ok:
                 acc_xy, acc_xx, acc_yy = acc_xy + pxy, acc_xx + pxx, acc_yy + pyy
@@ -194,7 +229,12 @@ def analyse(path, P, progress=None):
 
     spec = None
     if not np.isscalar(acc_xy):
-        spec = (f_axis, np.degrees(np.angle(acc_xy)), coherence(acc_xy, acc_xx, acc_yy))
+        ph3, co3 = [], []
+        for fc in THIRDS:
+            ph, bc = band_phase(f_axis, acc_xy, acc_xx, acc_yy, fc, 2 ** (1 / 6))
+            ph3.append(ph)
+            co3.append(bc)
+        spec = (THIRDS.copy(), np.array(ph3), np.array(co3))
     return {"rows": rows, "spec": spec, "fs": fs, "duration": nfr / fs, "t1": t1}
 
 
@@ -213,6 +253,9 @@ def summarise(res, P):
         if good.sum() > 2:
             S["drift"] = float(np.polyfit(t[good], dly[good], 1)[0] * 60)
     S["bands"] = []
+    sg = np.array([r["sigma_us"] for r in rows])
+    if good.any():
+        S["sigma_med"] = float(np.median(sg[good]))
     for fc in BANDS:
         ph = np.array([r[f"phase_{fc}"] for r in rows])
         if np.isfinite(ph).any():
@@ -261,7 +304,9 @@ def make_fig(res, P, fname):
             x.spines[s_].set_visible(False)
 
     x = ax[0][0]
+    sg = np.array([r_["sigma_us"] for r_ in rows])
     x.plot(t, dly, color=BLUE, lw=1.6)
+    x.fill_between(t, dly - sg, dly + sg, color=BLUE, alpha=0.25, lw=0)
     if np.isfinite(dly).any():
         x.axhline(np.nanmedian(dly), color=SUB, lw=1, ls="--")
     x.axhline(0, color=GRID, lw=1.4)
@@ -288,16 +333,18 @@ def make_fig(res, P, fname):
 
     if spec is not None:
         f, ph, coh = spec
-        m = (f >= 100) & (f <= 16000)
         x = ax[1][0]
-        x.semilogx(f[m], ph[m], color=BLUE, lw=1.3)
+        x.semilogx(f, np.where(coh >= P["min_coh"], ph, np.nan), color=BLUE, lw=1.6, marker="o", ms=4)
         x.axhline(0, color=GRID, lw=1.4)
-        style(x, "Record-average phase R − L", "frequency (Hz)", "degrees")
+        x.set_xlim(40, 20000)
+        style(x, "Record-average phase R − L, third-octave bands  (positive = R leads)",
+              "frequency (Hz)", "degrees")
         x = ax[1][1]
-        x.semilogx(f[m], coh[m], color=BLUE, lw=1.3)
+        x.semilogx(f, coh, color=BLUE, lw=1.6, marker="o", ms=4)
         x.axhline(P["min_coh"], color=SUB, lw=1, ls="--")
         x.set_ylim(0, 1.02)
-        style(x, "Record-average coherence", "frequency (Hz)", "γ²")
+        x.set_xlim(40, 20000)
+        style(x, "Record-average signal match per band", "frequency (Hz)", "γ²")
 
     axt.plot(rad, te, color=BLUE, lw=1.6, marker="o", ms=3.5)
     if np.isfinite(te).any():
@@ -317,8 +364,9 @@ def make_fig(res, P, fname):
           "groove radius (mm)", "degrees")
 
     desc = (f"{P['rpm']:.2f} rpm · r {P['r_outer']:g} → {P['r_inner']:g} mm · "
-            f"block {P['block']:g} s · {P['fmin']:g}–{P['fmax']:g} Hz · "
-            f"contact width {P['contact_width_um']:g} µm"
+            f"block {P['block']:g} s · "
+            + f"{P['fmin']:g}–{P['fmax']:g} Hz · "
+            + f"contact width {P['contact_width_um']:g} µm"
             + (f" · arm L={P['eff_length']:g} P2S={P['pivot_spindle']:g} β={P['offset_angle']:g}°"
                if P["use_arm"] else ""))
     fig.suptitle(f"{fname}\n{desc}", fontsize=BASE_FONT, color=FG, y=0.975)
@@ -336,9 +384,9 @@ def csv_bytes(res, kind):
             out.write(",".join(f"{r_.get(c, float('nan')):.5g}" for c in cols) + "\n")
     else:
         f, ph, coh = res["spec"]
-        out.write("freq_hz,phase_deg,coherence\n")
+        out.write("band_centre_hz,phase_deg,signal_match\n")
         for a, b, c in zip(f, ph, coh):
-            out.write(f"{a:.2f},{b:.3f},{c:.4f}\n")
+            out.write(f"{a:.1f},{b:.3f},{c:.4f}\n")
     return out.getvalue().encode()
 
 
@@ -370,7 +418,7 @@ def main():
         t_inner = st.number_input("File time at inner radius (s)  [0 = end of analysed span]",
                                   0.0, 100000.0, 0.0, 1.0)
         st.header("Analysis")
-        block = st.number_input("Block length (s)", 2.0, 120.0, 20.0, 1.0)
+        block = st.number_input("Block length (s)", 2.0, 120.0, 10.0, 1.0)
         start = st.number_input("Analyse from (s)", 0.0, 100000.0, 0.0, 1.0)
         end = st.number_input("Analyse to (s)  [0 = end of file]", 0.0, 100000.0, 0.0, 1.0)
         contact_w = st.number_input("Contact width across groove (µm)", 5.0, 80.0, 25.0, 0.5,
@@ -381,16 +429,46 @@ def main():
                                      help="E.g. measured with a loopback test. Subtracted before "
                                           "the tracking angle is computed.")
         with st.expander("Advanced"):
-            fmin = st.number_input("Delay band low (Hz)", 50.0, 5000.0, 300.0, 50.0)
-            fmax = st.number_input("Delay band high (Hz)", 1000.0, 20000.0, 8000.0, 500.0)
-            min_coh = st.slider("Minimum coherence", 0.5, 0.99, 0.80, 0.01)
+            fmin = st.number_input("Delay band low (Hz)", 50.0, 5000.0, 100.0, 50.0)
+            fmax = st.number_input("Delay band high (Hz)", 1000.0, 20000.0, 10000.0, 500.0)
+            max_sigma = st.number_input("Maximum uncertainty per block (µs)", 0.05, 20.0, 1.0, 0.05,
+                                        help="A block is dropped if its standard error exceeds this.")
+            min_match = st.slider("Minimum signal match for a block", 0.05, 0.99, 0.20, 0.01,
+                                  help="Share of the signal energy that is coherent between L and R. "
+                                       "The uncertainty limit below is the main quality gate.")
+            min_coh = st.slider("Minimum coherence for band phases", 0.3, 0.99, 0.80, 0.01,
+                                help="Octave and third-octave band phases are only shown above this.")
             silence_db = st.number_input("Silence threshold (dBFS)", -120.0, -20.0, -60.0, 1.0)
-            max_lag = st.number_input("Maximum delay searched (µs)", 50.0, 2000.0, 500.0, 50.0)
+            amp_exp = st.number_input("Level weighting exponent", 0.0, 3.0, 1.0, 0.5,
+                                      help="Weights each frequency bin by its signal level to this "
+                                           "power, so strong components outvote weak coherent junk "
+                                           "such as clicks and harmonics. 0 = off.")
+            max_lag = st.number_input("Maximum delay searched (µs)", 20.0, 1000.0, 100.0, 10.0,
+                                      help="Keep this below half a period of a test tone "
+                                           "(500 µs at 1 kHz, 159 µs at 3.15 kHz).")
         st.header("Tonearm geometry (optional)")
         use_arm = st.checkbox("Overlay arm geometry and fit")
         eff_len = st.number_input("Effective length (mm)", 150.0, 400.0, 239.39, 0.01)
-        p2s = st.number_input("Pivot to spindle (mm)", 150.0, 400.0, 222.10, 0.01)
+        p2s_mode = st.radio("Pivot position given as", ["Pivot to spindle", "Overhang"],
+                            horizontal=True)
+        if p2s_mode == "Pivot to spindle":
+            p2s = st.number_input("Pivot to spindle (mm)", 150.0, 400.0, 222.10, 0.01,
+                                  help="Effective length minus overhang, not the effective length.")
+        else:
+            ov = st.number_input("Overhang (mm)", -20.0, 60.0, 17.29, 0.01,
+                                 help="Stylus overhang past the spindle; pivot to spindle = "
+                                      "effective length − overhang.")
+            p2s = eff_len - ov
         beta = st.number_input("Offset angle (deg)", 0.0, 40.0, 22.98, 0.01)
+        if use_arm:
+            nl = arm_nulls(eff_len, p2s, beta)
+            st.caption(f"Overhang {eff_len - p2s:.2f} mm · null radii: "
+                       + (", ".join(f"{x:.1f}" for x in nl) + " mm" if nl
+                          else "none between 40 and 160 mm"))
+            if len(nl) != 2:
+                st.warning("These values do not give two null points. Check that pivot to "
+                           "spindle is the effective length minus the overhang, and that the "
+                           "offset angle is right.")
         flip_geo = st.checkbox("Reverse geometry sign",
                                help="Tick if the fitted scale k comes out negative "
                                     "(left-hand arm, swapped channel wiring).")
@@ -401,8 +479,8 @@ def main():
 
     P = dict(rpm=rpm, r_outer=r_outer, r_inner=r_inner, t_outer=t_outer, t_inner=t_inner,
              block=block, start=start, end=end, contact_width_um=contact_w,
-             static_offset_us=static_off, fmin=fmin, fmax=fmax, min_coh=min_coh,
-             silence_db=silence_db, max_lag_us=max_lag, use_arm=use_arm,
+             static_offset_us=static_off, fmin=fmin, fmax=fmax, min_coh=min_coh, min_match=min_match,
+             silence_db=silence_db, max_lag_us=max_lag, max_sigma_us=max_sigma, amp_exp=amp_exp, use_arm=use_arm,
              eff_length=eff_len, pivot_spindle=p2s, offset_angle=beta, flip_geo=flip_geo,
              ylim_track=ylim_track, ylim_time=ylim_time, ylim_phase=ylim_phase)
 
@@ -412,8 +490,14 @@ def main():
             "**Convention.** Everything is R minus L and positive means R leads: "
             "phase = arg(R·conj(L)), time = t_L − t_R, and for a pure time offset "
             "phase = +360·f·time.\n\n"
-            "**Time and phase** are measured from the L/R cross-spectrum of each block, "
-            "weighted by coherence. Blocks with low coherence (silence, clicks, run-out) are skipped.\n\n"
+            "**Time and phase** are found automatically, whether the record carries music, noise or a "
+            "single test tone. For each block the app compares L and R in the frequency domain. Every "
+            "frequency bin is weighted by how well L and R agree there (coherence), so bins that carry "
+            "a coherent signal dominate and bins that carry only noise count for almost nothing. A "
+            "line through the origin is fitted to phase against frequency; its slope is the time offset. "
+            "The shaded band on the time plot is the estimated standard error. Blocks with a poor signal "
+            "match or a large uncertainty are skipped. A single tone is unambiguous only within half a "
+            "period (±500 µs at 1 kHz); tones above about 5 kHz are not reliable.\n\n"
             "**Tracking error (experimental model).** The two groove-wall contact points are "
             "about 25 µm apart across the stylus. A horizontal tracking error d rotates that axis "
             "and shifts the contact points by w·sin d along the groove, so the channels read "
@@ -460,7 +544,9 @@ def main():
     S = summarise(res, P)
     st.subheader(f"{up.name}  ·  {SCRIPT_NAME} REV{REV}")
     st.caption(f"{res['fs']} Hz, {res['duration']:.1f} s, {S['n_blocks']} blocks of {P['block']:g} s "
-               f"used, {S['n_good']} with coherence ≥ {P['min_coh']:g}")
+               f"analysed, {S['n_good']} accepted (signal match ≥ {P['min_match']:g} and "
+               f"uncertainty ≤ {P['max_sigma_us']:g} µs)"
+               + (f", median uncertainty {S['sigma_med']:.2f} µs" if "sigma_med" in S else ""))
     if "median" in S:
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Median time (R leads +)", f"{S['median']:+.2f} µs",
@@ -469,7 +555,7 @@ def main():
                   delta_color="off")
         c3.metric("Drift across span", f"{S.get('drift', float('nan')):+.3f} µs/min")
         ph1k = [b for b in S["bands"] if b[0] == 1000]
-        c4.metric("Phase @ 1 kHz", f"{ph1k[0][1]:+.2f}°" if ph1k else "n/a")
+        c4.metric("Phase @ 1 kHz", f"{ph1k[0][1]:+.2f}°" if ph1k else "n/a (no signal there)")
 
     fig = make_fig(res, P, up.name)
     st.pyplot(fig)
