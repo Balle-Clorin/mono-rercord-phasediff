@@ -56,7 +56,13 @@ from scipy import signal
 
 # ---------------------------------------------------------------- constants
 SCRIPT_NAME = "mono_lp_channel_timing"
-REV = 2
+REV = 3          # REV3: record presets for the groove radii (+ custom); REV2: level-weighted estimator
+RECORD_PRESETS = {                       # name: (outer radius mm, inner radius mm)
+    "AP Ellington Masterpieces, side 1": (144.0, 64.0),
+    "Sperling 1 kHz": (146.0, 57.5),
+    "ClearAudio Trackability 3150 Hz": (127.0, 69.0),
+}
+CUSTOM_RECORD = "Custom (enter radii)"
 APP_NAME = "Mono record channel timing"
 BASE_FONT = 13
 BANDS = [250, 500, 1000, 2000, 4000, 8000]          # octave band centres, Hz
@@ -357,13 +363,15 @@ def make_fig(res, P, fname):
         axt.plot(rr, g, color=ORANGE, lw=1.6)
         axt.text(rr[0], g[0], " arm geometry", color=FG, fontsize=BASE_FONT - 3, va="center")
     axt.axhline(0, color=GRID, lw=1.4)
-    axt.set_xlim(60, 150)
+    axt.set_xlim(min(60.0, P["r_inner"] - 2.5), max(150.0, P["r_outer"] + 2.5))
     if P.get("ylim_track"):
         axt.set_ylim(*P["ylim_track"])
     style(axt, "Horizontal tracking error vs groove radius  (positive = R leads)",
           "groove radius (mm)", "degrees")
 
-    desc = (f"{P['rpm']:.2f} rpm · r {P['r_outer']:g} → {P['r_inner']:g} mm · "
+    rec = P.get("record_name")
+    desc = ((f"{rec} · " if rec and rec != CUSTOM_RECORD else "")
+            + f"{P['rpm']:.2f} rpm · r {P['r_outer']:g} → {P['r_inner']:g} mm · "
             f"block {P['block']:g} s · "
             + f"{P['fmin']:g}–{P['fmax']:g} Hz · "
             + f"contact width {P['contact_width_um']:g} µm"
@@ -412,8 +420,14 @@ def main():
         rpm = {"33.33 rpm": 100 / 3, "45 rpm": 45.0, "78 rpm": 78.26}.get(rpm_choice)
         if rpm is None:
             rpm = st.number_input("rpm", 10.0, 120.0, 33.33, 0.01)
-        r_outer = st.number_input("Groove radius at outer time (mm)", 30.0, 160.0, 144.0, 0.5)
-        r_inner = st.number_input("Groove radius at inner time (mm)", 30.0, 160.0, 64.0, 0.5)
+        record_name = st.selectbox("Record / track", list(RECORD_PRESETS) + [CUSTOM_RECORD],
+                                   help="Sets the groove radius at the start and end of the track. "
+                                        "Pick Custom to enter your own. The values stay editable.")
+        r0, r1 = RECORD_PRESETS.get(record_name, (144.0, 64.0))
+        r_outer = st.number_input("Groove radius at outer time (mm)", 30.0, 160.0, r0, 0.5,
+                                  key=f"r_outer_{record_name}")
+        r_inner = st.number_input("Groove radius at inner time (mm)", 30.0, 160.0, r1, 0.5,
+                                  key=f"r_inner_{record_name}")
         t_outer = st.number_input("File time at outer radius (s)", 0.0, 100000.0, 0.0, 1.0)
         t_inner = st.number_input("File time at inner radius (s)  [0 = end of analysed span]",
                                   0.0, 100000.0, 0.0, 1.0)
@@ -477,7 +491,7 @@ def main():
         ylim_time = yrange("time R − L (µs)", -10.0, 10.0, "ytm")
         ylim_phase = yrange("band phase (deg)", -10.0, 10.0, "yph")
 
-    P = dict(rpm=rpm, r_outer=r_outer, r_inner=r_inner, t_outer=t_outer, t_inner=t_inner,
+    P = dict(record_name=record_name, rpm=rpm, r_outer=r_outer, r_inner=r_inner, t_outer=t_outer, t_inner=t_inner,
              block=block, start=start, end=end, contact_width_um=contact_w,
              static_offset_us=static_off, fmin=fmin, fmax=fmax, min_coh=min_coh, min_match=min_match,
              silence_db=silence_db, max_lag_us=max_lag, max_sigma_us=max_sigma, amp_exp=amp_exp, use_arm=use_arm,
