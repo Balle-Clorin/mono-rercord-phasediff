@@ -488,18 +488,18 @@ def main():
                                            "(500 µs at 1 kHz, 159 µs at 3.15 kHz).")
         st.header("Tonearm geometry (optional)")
         use_arm = st.checkbox("Overlay arm geometry and fit")
-        eff_len = st.number_input("Effective length (mm)", 150.0, 400.0, 239.39, 0.01)
+        eff_len = st.number_input("Effective length (mm)", 150.0, 400.0, 233.15, 0.01)
         p2s_mode = st.radio("Pivot position given as", ["Pivot to spindle", "Overhang"],
                             horizontal=True)
         if p2s_mode == "Pivot to spindle":
-            p2s = st.number_input("Pivot to spindle (mm)", 150.0, 400.0, 222.10, 0.01,
+            p2s = st.number_input("Pivot to spindle (mm)", 150.0, 400.0, 215.35, 0.01,
                                   help="Effective length minus overhang, not the effective length.")
         else:
-            ov = st.number_input("Overhang (mm)", -20.0, 60.0, 17.29, 0.01,
+            ov = st.number_input("Overhang (mm)", -20.0, 60.0, 17.8, 0.01,
                                  help="Stylus overhang past the spindle; pivot to spindle = "
                                       "effective length − overhang.")
             p2s = eff_len - ov
-        beta = st.number_input("Offset angle (deg)", 0.0, 40.0, 22.98, 0.01)
+        beta = st.number_input("Offset angle (deg)", 0.0, 40.0, 23.64, 0.01)
         if use_arm:
             nl = arm_nulls(eff_len, p2s, beta)
             st.caption(f"Overhang {eff_len - p2s:.2f} mm · null radii: "
