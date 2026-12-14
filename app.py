@@ -56,7 +56,7 @@ from scipy import signal
 
 # ---------------------------------------------------------------- constants
 SCRIPT_NAME = "mono_lp_channel_timing"
-REV = 3          # REV3: record presets for the groove radii (+ custom); REV2: level-weighted estimator
+REV = 4          # REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
 RECORD_PRESETS = {                       # name: (outer radius mm, inner radius mm)
     "AP Ellington Masterpieces, side 1": (144.0, 64.0),
     "Sperling 1 kHz": (146.0, 57.5),
@@ -133,6 +133,24 @@ def estimate_lead(f, pxy, pxx, pyy, fs, n_seg, P):
     match = float(np.sum(pxx[m] * g2[m]) / max(np.sum(pxx[m]), 1e-30))
     level = float(10 * np.log10(max(np.sum(pyy[m]), 1e-30) / max(np.sum(pxx[m]), 1e-30)))
     return lead, float(sigma), match, level
+
+
+def smooth_curve(y, n, kind="median"):
+    """Running median or mean over n blocks (odd). NaN-aware; the window shrinks symmetrically
+    at the two ends so the end points are not pulled inwards. n <= 1 returns y unchanged."""
+    y = np.asarray(y, dtype=float)
+    n = int(n)
+    if n <= 1:
+        return y
+    h, out = n // 2, np.full_like(y, np.nan)
+    f = np.nanmedian if kind == "median" else np.nanmean
+    for i in range(len(y)):
+        if not np.isfinite(y[i]):
+            continue
+        k = min(h, i, len(y) - 1 - i)
+        seg = y[i - k:i + k + 1]
+        out[i] = f(seg[np.isfinite(seg)])
+    return out
 
 
 def arm_geometry(r_mm, L, D, beta_deg):
@@ -352,10 +370,18 @@ def make_fig(res, P, fname):
         x.set_xlim(40, 20000)
         style(x, "Record-average signal match per band", "frequency (Hz)", "γ²")
 
-    axt.plot(rad, te, color=BLUE, lw=1.6, marker="o", ms=3.5)
-    if np.isfinite(te).any():
+    sn = int(P.get("smooth_n", 1))
+    if sn > 1:
+        tes = smooth_curve(te, sn, P.get("smooth_kind", "median"))
+        axt.plot(rad, te, color=BLUE, lw=0, marker="o", ms=3, alpha=0.35)       # raw blocks, faint
+        axt.plot(rad, tes, color=BLUE, lw=2.2)                                   # smoothed
+        lab = f"from time offset, {P.get('smooth_kind', 'median')} of {sn} blocks "
+    else:
+        tes, lab = te, "from time offset "
+        axt.plot(rad, te, color=BLUE, lw=1.6, marker="o", ms=3.5)
+    if np.isfinite(tes).any():
         j = int(np.nanargmax(rad))
-        axt.text(rad[j], te[j], "from time offset ", color=FG, fontsize=BASE_FONT - 3,
+        axt.text(rad[j], tes[j], lab, color=FG, fontsize=BASE_FONT - 3,
                  va="bottom", ha="right")
     if P["use_arm"]:
         rr = np.linspace(P["r_inner"], P["r_outer"], 200)
@@ -486,12 +512,19 @@ def main():
         flip_geo = st.checkbox("Reverse geometry sign",
                                help="Tick if the fitted scale k comes out negative "
                                     "(left-hand arm, swapped channel wiring).")
+        st.header("Smoothing of tracking-error plot")
+        smooth_n = st.slider("Smoothing window (blocks)", 1, 31, 1, 2,
+                             help="1 = off. Running median or mean over this many neighbouring blocks, "
+                                  "applied to the tracking-error panel only. The raw blocks are drawn faint "
+                                  "behind the smoothed line; CSV and summary stay unsmoothed.")
+        smooth_kind = st.radio("Smoothing type", ["median", "mean"], horizontal=True,
+                               help="Median ignores single bad blocks; mean is smoother but follows outliers.")
         st.header("Plot Y ranges")
         ylim_track = yrange("tracking error (deg)", -5.0, 5.0, "yt")
         ylim_time = yrange("time R − L (µs)", -10.0, 10.0, "ytm")
         ylim_phase = yrange("band phase (deg)", -10.0, 10.0, "yph")
 
-    P = dict(record_name=record_name, rpm=rpm, r_outer=r_outer, r_inner=r_inner, t_outer=t_outer, t_inner=t_inner,
+    P = dict(smooth_n=smooth_n, smooth_kind=smooth_kind, record_name=record_name, rpm=rpm, r_outer=r_outer, r_inner=r_inner, t_outer=t_outer, t_inner=t_inner,
              block=block, start=start, end=end, contact_width_um=contact_w,
              static_offset_us=static_off, fmin=fmin, fmax=fmax, min_coh=min_coh, min_match=min_match,
              silence_db=silence_db, max_lag_us=max_lag, max_sigma_us=max_sigma, amp_exp=amp_exp, use_arm=use_arm,
