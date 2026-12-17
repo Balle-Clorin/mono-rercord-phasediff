@@ -56,7 +56,7 @@ from scipy import signal
 
 # ---------------------------------------------------------------- constants
 SCRIPT_NAME = "mono_lp_channel_timing"
-REV = 7          # REV7: fit the manual arm curve to the data; REV6: two arm-geometry curves, SME V optimal and manual; REV5: robust phase fit, harmonic and distortion bins are rejected; REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
+REV = 7          # REV7: fit the manual arm curve to the data (static offset only fitted on request); REV6: two arm-geometry curves, SME V optimal and manual; REV5: robust phase fit, harmonic and distortion bins are rejected; REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
 RECORD_PRESETS = {                       # name: (outer radius mm, inner radius mm)
     "AP Ellington Masterpieces, side 1": (144.0, 64.0),
     "Sperling 1 kHz": (146.0, 57.5),
@@ -705,10 +705,12 @@ def main():
             "Parameters to fit", ["Overhang (pivot to spindle)", "Offset angle", "Effective length"],
             default=["Overhang (pivot to spindle)", "Offset angle"], disabled=not (use_arm and fit_arm_on),
             help="Effective length is badly determined by a single side. Leave it fixed unless you have to.")
-        fit_offset = st.checkbox("Also fit the static offset", value=True, disabled=not (use_arm and fit_arm_on),
-                                 help="Fixed L/R delay of the chain or record. Applied to the measured curve "
-                                      "when ticked. Without it the fit can only match a curve that passes "
-                                      "through the unshifted data.")
+        fit_offset = st.checkbox("Also fit the static offset", value=False, disabled=not (use_arm and fit_arm_on),
+                                 help="Off: the geometry has to explain the level of the curve, with the static "
+                                      "offset set in the sidebar (0 for a clean chain). On: a fixed L/R delay "
+                                      "is fitted too and applied to the measured curve, which lets the "
+                                      "geometry drift (on the Ellington it moved the outer null from 122 to "
+                                      "100 mm). Tick it only if the record has a real fixed offset.")
         fit_plausible = st.checkbox("Keep the null points realistic (55–90 and 100–145 mm)", value=True,
                                     disabled=not (use_arm and fit_arm_on),
                                     help="A pivoted arm has two nulls inside the record. Without this the fit "
