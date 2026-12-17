@@ -56,7 +56,7 @@ from scipy import signal
 
 # ---------------------------------------------------------------- constants
 SCRIPT_NAME = "mono_lp_channel_timing"
-REV = 5          # REV5: robust phase fit, harmonic and distortion bins are rejected; REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
+REV = 6          # REV6: two arm-geometry curves, SME V optimal and manual; REV5: robust phase fit, harmonic and distortion bins are rejected; REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
 RECORD_PRESETS = {                       # name: (outer radius mm, inner radius mm)
     "AP Ellington Masterpieces, side 1": (144.0, 64.0),
     "Sperling 1 kHz": (146.0, 57.5),
@@ -72,6 +72,9 @@ UP = 16                                             # cross-correlation upsampli
 
 BG, FG, SUB, GRID = "#1e1e1e", "#efefef", "#9c9c9c", "#3a3a3a"
 BLUE, ORANGE = "#338ced", "#e76624"
+GREEN = "#5fbf6a"
+# Theoretical optimal geometry, SME V: effective length, pivot to spindle (overhang 17.80), offset angle
+SME_V = dict(name="SME V", eff_length=233.15, pivot_spindle=215.35, offset_angle=23.64)
 BAND_COLORS = ["#2a5f9e", "#2f74c0", "#338ced", "#5ea6f2", "#8dbff6", "#bcd7f7"]  # 250 Hz -> 8 kHz
 
 
@@ -217,11 +220,13 @@ def arm_nulls(L, D, beta_deg):
     return [float(r[i] - a[i] * (r[i + 1] - r[i]) / (a[i + 1] - a[i])) for i in idx]
 
 
-def geo_error(r_mm, P):
+def geo_error(r_mm, P, arm="manual"):
     """Geometric tracking error in the textbook sign, which is taken to mean R leads
     (see module docstring). 'Reverse geometry sign' flips it for a left-hand arm
     or swapped channel wiring."""
     sign = -1.0 if P.get("flip_geo") else 1.0
+    if arm == "sme":
+        return sign * arm_geometry(r_mm, SME_V["eff_length"], SME_V["pivot_spindle"], SME_V["offset_angle"])[0]
     return sign * arm_geometry(r_mm, P["eff_length"], P["pivot_spindle"], P["offset_angle"])[0]
 
 
@@ -279,6 +284,7 @@ def analyse(path, P, progress=None):
                                if np.isfinite(sd) and abs(sd) <= 1 else np.nan)
         if P["use_arm"]:
             r_["track_err_geo_deg"] = float(geo_error([r_["radius_mm"]], P)[0])
+            r_["track_err_sme_deg"] = float(geo_error([r_["radius_mm"]], P, "sme")[0])
 
     spec = None
     if not np.isscalar(acc_xy):
@@ -318,7 +324,8 @@ def summarise(res, P):
         for rt in np.linspace(P["r_outer"], P["r_inner"], 6):
             j = int(np.argmin(np.abs(rad - rt)))
             if np.isfinite(te[j]):
-                S["table"].append((rad[j], te[j], rows[j].get("track_err_geo_deg", np.nan)))
+                S["table"].append((rad[j], te[j], rows[j].get("track_err_geo_deg", np.nan),
+                                   rows[j].get("track_err_sme_deg", np.nan)))
     if P["use_arm"] and good.sum() > 2:
         gd = np.array([r["track_err_geo_deg"] for r in rows])
         w = P["contact_width_um"] * 1e-6
@@ -414,9 +421,12 @@ def make_fig(res, P, fname):
                  va="bottom", ha="right")
     if P["use_arm"]:
         rr = np.linspace(P["r_inner"], P["r_outer"], 200)
-        g = geo_error(rr, P)
-        axt.plot(rr, g, color=ORANGE, lw=1.6)
-        axt.text(rr[0], g[0], " arm geometry", color=FG, fontsize=BASE_FONT - 3, va="center")
+        axt.plot(rr, geo_error(rr, P, "sme"), color=GREEN, lw=1.6, ls="--",
+                 label=f"Optimal, {SME_V['name']} ({SME_V['eff_length']:g} / {SME_V['pivot_spindle']:g} / {SME_V['offset_angle']:g}°)")
+        axt.plot(rr, geo_error(rr, P), color=ORANGE, lw=1.6,
+                 label=f"Manual ({P['eff_length']:g} / {P['pivot_spindle']:g} / {P['offset_angle']:g}°)")
+        axt.legend(loc="lower right", fontsize=BASE_FONT - 4, facecolor=BG, edgecolor=GRID,
+                   labelcolor=FG, framealpha=0.9)
     axt.axhline(0, color=GRID, lw=1.4)
     axt.set_xlim(min(60.0, P["r_inner"] - 2.5), max(150.0, P["r_outer"] + 2.5))
     if P.get("ylim_track"):
@@ -647,10 +657,11 @@ def main():
     with right:
         st.markdown("**Tracking error vs radius (positive = R leads)**")
         tab = []
-        for rr_, m_, g_ in S["table"]:
+        for rr_, m_, g_, sme_ in S["table"]:
             row = {"radius (mm)": f"{rr_:.1f}", "measured (deg)": f"{m_:+.2f}"}
             if P["use_arm"]:
-                row["geometric (deg)"] = f"{g_:+.2f}"
+                row["manual arm (deg)"] = f"{g_:+.2f}"
+                row[f"{SME_V['name']} optimal (deg)"] = f"{sme_:+.2f}"
             tab.append(row)
         st.table(tab)
         if "fit" in S:
