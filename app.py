@@ -56,7 +56,7 @@ from scipy import signal
 
 # ---------------------------------------------------------------- constants
 SCRIPT_NAME = "mono_lp_channel_timing"
-REV = 6          # REV6: two arm-geometry curves, SME V optimal and manual; REV5: robust phase fit, harmonic and distortion bins are rejected; REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
+REV = 7          # REV7: fit the manual arm curve to the data; REV6: two arm-geometry curves, SME V optimal and manual; REV5: robust phase fit, harmonic and distortion bins are rejected; REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
 RECORD_PRESETS = {                       # name: (outer radius mm, inner radius mm)
     "AP Ellington Masterpieces, side 1": (144.0, 64.0),
     "Sperling 1 kHz": (146.0, 57.5),
@@ -230,6 +230,120 @@ def geo_error(r_mm, P, arm="manual"):
     return sign * arm_geometry(r_mm, P["eff_length"], P["pivot_spindle"], P["offset_angle"])[0]
 
 
+def geo_err_params(r_mm, L, D, beta, flip=False):
+    """Geometric tracking error (deg, sign as geo_error) for explicit arm parameters."""
+    return (-1.0 if flip else 1.0) * arm_geometry(r_mm, L, D, beta)[0]
+
+
+NULL_WINDOWS = ((55.0, 90.0), (100.0, 145.0))      # plausible inner / outer null radii (mm)
+
+
+def closed_nulls(L, D, beta_deg):
+    """Null radii of the textbook error: r = L sin(b) +- sqrt(D^2 - L^2 cos^2(b)); None if there are none."""
+    b = np.radians(beta_deg)
+    disc = D ** 2 - (L * np.cos(b)) ** 2
+    if disc < 0:
+        return None
+    return L * np.sin(b) - np.sqrt(disc), L * np.sin(b) + np.sqrt(disc)
+
+
+def fit_arm(rad, lead_us, P, free=("overhang", "angle"), fit_offset=True, plausible=True):
+    """Fit arm geometry to the measured time lead:  lead = c0 + (w/v) sin(geometric error).
+    free: any of 'overhang' (pivot to spindle D), 'angle' (offset angle), 'length' (effective length).
+    The contact width w is taken from P and stays fixed, so the amplitude of the curve is set by the
+    geometry. c0 is the static offset (fitted, or P['static_offset_us'] if fit_offset is False).
+    Returns dict(L, D, beta, offset_us, rms_us, rms0_us, n, nulls, edge) or None."""
+    from scipy.optimize import least_squares
+    rad, lead_us = np.asarray(rad, float), np.asarray(lead_us, float)
+    ok = np.isfinite(rad) & np.isfinite(lead_us)
+    if ok.sum() < 6 or not free:
+        return None
+    r, y = rad[ok], lead_us[ok]
+    v = 2 * np.pi * r * 1e-3 * P["rpm"] / 60
+    w = P["contact_width_um"] * 1e-6
+    flip = bool(P.get("flip_geo"))
+    L0, D0, B0 = P["eff_length"], P["pivot_spindle"], P["offset_angle"]
+
+    def unpack(x):
+        i, L, D, B = 0, L0, D0, B0
+        if "length" in free:
+            L = x[i]; i += 1
+        if "overhang" in free:
+            D = L - x[i]; i += 1        # parameter is the overhang, so D follows L
+        elif "length" in free:
+            D = D0 - (L0 - L)           # keep the overhang when only the length is free
+        if "angle" in free:
+            B = x[i]
+        return L, D, B
+
+    def pred(x):
+        L, D, B = unpack(x)
+        return w * np.sin(np.radians(geo_err_params(r, L, D, B, flip))) / v * 1e6
+
+    def penalty(x):
+        """Soft constraint (in us per mm): both nulls inside realistic windows."""
+        if not plausible:
+            return 0.0
+        L, D, B = unpack(x)
+        nl = closed_nulls(L, D, B)
+        if nl is None:
+            return 50.0
+        (a1, b1), (a2, b2) = NULL_WINDOWS
+        n1, n2 = nl
+        return 0.5 * (max(0, a1 - n1) + max(0, n1 - b1) + max(0, a2 - n2) + max(0, n2 - b2))
+
+    def resid(x):
+        p = pred(x)
+        c0 = float(np.mean(y - p)) if fit_offset else P["static_offset_us"]
+        return np.append(y - p - c0, penalty(x))
+
+    lo, hi, base = [], [], []
+    if "length" in free:
+        lo.append(150.0); hi.append(400.0); base.append(L0)
+    if "overhang" in free:
+        lo.append(0.0); hi.append(45.0); base.append(L0 - D0)
+    if "angle" in free:
+        lo.append(5.0); hi.append(45.0); base.append(B0)
+    starts = [np.array(base)]
+    grid_ov, grid_b = (5, 12, 18, 25, 32), (12, 18, 24, 30, 36)
+    for ov in (grid_ov if "overhang" in free else (None,)):
+        for b in (grid_b if "angle" in free else (None,)):
+            x = list(base)
+            j = 0
+            if "length" in free:
+                j += 1
+            if "overhang" in free:
+                x[j] = ov; j += 1
+            if "angle" in free:
+                x[j] = b
+            starts.append(np.array(x, float))
+    best = None
+    for x0 in starts:
+        try:
+            sol = least_squares(resid, np.clip(x0, lo, hi), bounds=(lo, hi), x_scale=1.0)
+        except Exception:
+            continue
+        if np.all(np.isfinite(sol.fun)) and (best is None or sol.cost < best.cost):
+            best = sol
+    if best is None:
+        return None
+    L, D, B = unpack(best.x)
+    c0 = float(np.mean(y - pred(best.x))) if fit_offset else float(P["static_offset_us"])
+    rms = float(np.sqrt(np.mean(best.fun[:-1] ** 2)))
+    r0 = resid(np.array(base))[:-1]
+    edge = [n for n, xv, l, h in zip([f for f in ("length", "overhang", "angle") if f in free],
+                                    best.x, lo, hi) if abs(xv - l) < 1e-3 or abs(xv - h) < 1e-3]
+    names = [f for f in ("length", "overhang", "angle") if f in free]
+    try:
+        cov = rms ** 2 * np.linalg.inv(best.jac[:-1].T @ best.jac[:-1])
+        sd = {n_: float(np.sqrt(max(cov[i, i], 0.0))) for i, n_ in enumerate(names)}
+    except np.linalg.LinAlgError:
+        sd = {n_: float("nan") for n_ in names}
+    return dict(L=float(L), D=float(D), beta=float(B), offset_us=c0, rms_us=rms, sd=sd,
+                rms0_us=float(np.sqrt(np.mean(r0 ** 2))), n=int(ok.sum()),
+                nulls=arm_nulls(L, D, B), edge=edge, plausible=bool(plausible))
+
+
 def analyse(path, P, progress=None):
     """Block-wise analysis of a stereo file on disk. Returns a result dict."""
     with sf.SoundFile(path) as fh:
@@ -286,6 +400,23 @@ def analyse(path, P, progress=None):
             r_["track_err_geo_deg"] = float(geo_error([r_["radius_mm"]], P)[0])
             r_["track_err_sme_deg"] = float(geo_error([r_["radius_mm"]], P, "sme")[0])
 
+    arm_fit = None
+    if P["use_arm"] and P.get("fit_arm"):
+        arm_fit = fit_arm([r_["radius_mm"] for r_ in rows], [r_["time_lead_us"] for r_ in rows], P,
+                          P.get("fit_free", ("overhang", "angle")), P.get("fit_offset", True),
+                          P.get("fit_plausible", True))
+        if arm_fit:
+            Pf = {**P, "eff_length": arm_fit["L"], "pivot_spindle": arm_fit["D"],
+                  "offset_angle": arm_fit["beta"]}
+            if P.get("fit_offset", True):
+                Pf["static_offset_us"] = arm_fit["offset_us"]
+            for r_ in rows:
+                v = 2 * np.pi * r_["radius_mm"] * 1e-3 * P["rpm"] / 60
+                sd = (r_["time_lead_us"] - Pf["static_offset_us"]) * 1e-6 * v / w
+                r_["track_err_deg"] = (np.degrees(np.arcsin(sd))
+                                       if np.isfinite(sd) and abs(sd) <= 1 else np.nan)
+                r_["track_err_geo_deg"] = float(geo_error([r_["radius_mm"]], Pf)[0])
+
     spec = None
     if not np.isscalar(acc_xy):
         ph3, co3 = [], []
@@ -294,10 +425,22 @@ def analyse(path, P, progress=None):
             ph3.append(ph)
             co3.append(bc)
         spec = (THIRDS.copy(), np.array(ph3), np.array(co3))
-    return {"rows": rows, "spec": spec, "fs": fs, "duration": nfr / fs, "t1": t1}
+    return {"rows": rows, "spec": spec, "fs": fs, "duration": nfr / fs, "t1": t1, "arm_fit": arm_fit}
+
+
+def eff_params(res, P):
+    """P with the fitted arm geometry and static offset substituted, when an arm fit was made."""
+    f = res.get("arm_fit")
+    if not f:
+        return P
+    Pf = {**P, "eff_length": f["L"], "pivot_spindle": f["D"], "offset_angle": f["beta"]}
+    if P.get("fit_offset", True):
+        Pf["static_offset_us"] = f["offset_us"]
+    return Pf
 
 
 def summarise(res, P):
+    P = eff_params(res, P)
     rows = res["rows"]
     t = np.array([r["time_s"] for r in rows])
     dly = np.array([r["time_lead_us"] for r in rows])
@@ -339,6 +482,8 @@ def summarise(res, P):
 
 # ---------------------------------------------------------------- plotting
 def make_fig(res, P, fname):
+    fitted = bool(res.get("arm_fit"))
+    P = eff_params(res, P)
     rows, spec = res["rows"], res["spec"]
     t = np.array([r["time_s"] for r in rows])
     dly = np.array([r["time_lead_us"] for r in rows])
@@ -424,7 +569,7 @@ def make_fig(res, P, fname):
         axt.plot(rr, geo_error(rr, P, "sme"), color=GREEN, lw=1.6, ls="--",
                  label=f"Optimal, {SME_V['name']} ({SME_V['eff_length']:g} / {SME_V['pivot_spindle']:g} / {SME_V['offset_angle']:g}°)")
         axt.plot(rr, geo_error(rr, P), color=ORANGE, lw=1.6,
-                 label=f"Manual ({P['eff_length']:g} / {P['pivot_spindle']:g} / {P['offset_angle']:g}°)")
+                 label=f"{'Fitted' if fitted else 'Manual'} ({P['eff_length']:.2f} / {P['pivot_spindle']:.2f} / {P['offset_angle']:.2f}°)")
         axt.legend(loc="lower right", fontsize=BASE_FONT - 4, facecolor=BG, edgecolor=GRID,
                    labelcolor=FG, framealpha=0.9)
     axt.axhline(0, color=GRID, lw=1.4)
@@ -440,7 +585,7 @@ def make_fig(res, P, fname):
             f"block {P['block']:g} s · "
             + f"{P['fmin']:g}–{P['fmax']:g} Hz · "
             + f"contact width {P['contact_width_um']:g} µm"
-            + (f" · arm L={P['eff_length']:g} P2S={P['pivot_spindle']:g} β={P['offset_angle']:g}°"
+            + (f" · arm L={P['eff_length']:.2f} P2S={P['pivot_spindle']:.2f} β={P['offset_angle']:.2f}°"
                if P["use_arm"] else ""))
     fig.suptitle(f"{fname}\n{desc}", fontsize=BASE_FONT, color=FG, y=0.975)
     fig.text(0.01, 0.01, f"{APP_NAME} · {SCRIPT_NAME} app.py REV{REV}",
@@ -551,6 +696,23 @@ def main():
         flip_geo = st.checkbox("Reverse geometry sign",
                                help="Tick if the fitted scale k comes out negative "
                                     "(left-hand arm, swapped channel wiring).")
+        fit_arm_on = st.checkbox(
+            "Fit the manual curve to the data", disabled=not use_arm,
+            help="Adjusts the geometry parameters ticked below so that the arm curve matches the measured "
+                 "time lead. The contact width above stays fixed. The fitted values replace the manual "
+                 "ones on the plot.")
+        fit_free_sel = st.multiselect(
+            "Parameters to fit", ["Overhang (pivot to spindle)", "Offset angle", "Effective length"],
+            default=["Overhang (pivot to spindle)", "Offset angle"], disabled=not (use_arm and fit_arm_on),
+            help="Effective length is badly determined by a single side. Leave it fixed unless you have to.")
+        fit_offset = st.checkbox("Also fit the static offset", value=True, disabled=not (use_arm and fit_arm_on),
+                                 help="Fixed L/R delay of the chain or record. Applied to the measured curve "
+                                      "when ticked. Without it the fit can only match a curve that passes "
+                                      "through the unshifted data.")
+        fit_plausible = st.checkbox("Keep the null points realistic (55–90 and 100–145 mm)", value=True,
+                                    disabled=not (use_arm and fit_arm_on),
+                                    help="A pivoted arm has two nulls inside the record. Without this the fit "
+                                         "can choose geometry that no real arm has.")
         st.header("Smoothing of tracking-error plot")
         smooth_n = st.slider("Smoothing window (blocks)", 1, 31, 1, 2,
                              help="1 = off. Running median or mean over this many neighbouring blocks, "
@@ -568,6 +730,9 @@ def main():
              static_offset_us=static_off, fmin=fmin, fmax=fmax, min_coh=min_coh, min_match=min_match,
              silence_db=silence_db, max_lag_us=max_lag, max_sigma_us=max_sigma, amp_exp=amp_exp, use_arm=use_arm,
              eff_length=eff_len, pivot_spindle=p2s, offset_angle=beta, flip_geo=flip_geo,
+             fit_arm=bool(use_arm and fit_arm_on), fit_offset=bool(fit_offset), fit_plausible=bool(fit_plausible),
+             fit_free=tuple({"Overhang (pivot to spindle)": "overhang", "Offset angle": "angle",
+                             "Effective length": "length"}[x] for x in fit_free_sel),
              ylim_track=ylim_track, ylim_time=ylim_time, ylim_phase=ylim_phase)
 
     up = st.file_uploader("Stereo recording of a MONO record (WAV or FLAC)", type=["wav", "flac"])
@@ -669,6 +834,34 @@ def main():
             st.write(f"Fit: measured = offset + k · geometric. Offset **{c0:+.2f} µs**, "
                      f"k **{k:.2f}** (effective contact width {weff:.1f} µm), "
                      f"residual rms {rms:.2f} µs.")
+        af = res.get("arm_fit")
+        if af:
+            sd = af["sd"]
+            st.markdown("**Fitted arm geometry**")
+            st.table([{"parameter": "Effective length (mm)", "fitted": f"{af['L']:.2f}",
+                       "± (1σ)": f"{sd['length']:.2f}" if "length" in sd else "fixed"},
+                      {"parameter": "Pivot to spindle (mm)", "fitted": f"{af['D']:.2f}",
+                       "± (1σ)": f"{sd['overhang']:.2f}" if "overhang" in sd else "fixed"},
+                      {"parameter": "Overhang (mm)", "fitted": f"{af['L'] - af['D']:.2f}", "± (1σ)": ""},
+                      {"parameter": "Offset angle (°)", "fitted": f"{af['beta']:.2f}",
+                       "± (1σ)": f"{sd['angle']:.2f}" if "angle" in sd else "fixed"},
+                      {"parameter": "Static offset (µs)", "fitted": f"{af['offset_us']:.2f}", "± (1σ)": ""}])
+            st.write(f"Null radii: {', '.join(f'{x:.1f}' for x in af['nulls']) or 'none'} mm · "
+                     f"residual rms {af['rms_us']:.2f} µs (manual values: {af['rms0_us']:.2f} µs) · "
+                     f"{af['n']} blocks.")
+            notes = []
+            if len(af["nulls"]) != 2:
+                notes.append("The fitted geometry does not have two null points.")
+            if af["edge"]:
+                notes.append("A parameter sits at its limit (" + ", ".join(af["edge"]) + ").")
+            big = [k_ for k_, v_ in sd.items() if not np.isfinite(v_) or (k_ == "length" and v_ > 10)
+                   or (k_ != "length" and v_ > 2)]
+            if big:
+                notes.append("Poorly determined: " + ", ".join(big) + ".")
+            notes.append("The record covers only part of the arm's range and the contact width is assumed, so "
+                         "the fitted geometry describes the shape of this curve. It is not a measurement of "
+                         "the arm; compare it with your own measured overhang and offset angle.")
+            st.caption(" ".join(notes))
 
     d1, d2, d3 = st.columns(3)
     stem = os.path.splitext(up.name)[0]
