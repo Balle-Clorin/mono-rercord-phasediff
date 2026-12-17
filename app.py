@@ -56,7 +56,7 @@ from scipy import signal
 
 # ---------------------------------------------------------------- constants
 SCRIPT_NAME = "mono_lp_channel_timing"
-REV = 4          # REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
+REV = 5          # REV5: robust phase fit, harmonic and distortion bins are rejected; REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
 RECORD_PRESETS = {                       # name: (outer radius mm, inner radius mm)
     "AP Ellington Masterpieces, side 1": (144.0, 64.0),
     "Sperling 1 kHz": (146.0, 57.5),
@@ -128,7 +128,36 @@ def estimate_lead(f, pxy, pxx, pyy, fs, n_seg, P):
     den = np.sum(wi[m] * f[m] ** 2)
     if den <= 0:
         return np.nan, np.inf, 0.0, np.nan
-    lead = tau0 + float(np.sum(wi[m] * d[m] * f[m]) / (2 * np.pi * den))
+    # robust: bins whose phase disagrees with the consensus delay (harmonic/tracking distortion
+    # products, which are not a common signal in L and R) are down-weighted (Tukey biweight)
+    sd_bin = 1.0 / np.sqrt(np.maximum(wi, 1e-12))                 # phase std per bin (rad)
+    cut = np.maximum(5.0 * sd_bin, np.radians(20.0))
+    # starting point: the delay that the largest total weight of bins agrees with
+    # (the GCC peak can sit on a strong distortion harmonic instead of the fundamental)
+    mi = np.where(m)[0]
+    mi = mi[np.argsort(wi[mi])[::-1][:1500]]
+    cand = np.arange(-P["max_lag_us"], P["max_lag_us"] + 1e-9, 0.5) * 1e-6 - tau0
+    rr = np.angle(np.exp(1j * (d[mi][None, :] - 2 * np.pi * f[mi][None, :] * cand[:, None])))
+    sc = np.sum(wi[mi][None, :] * (1.0 - np.clip(np.abs(rr) / cut[mi][None, :], 0, 1) ** 2) ** 2, axis=1)
+    delta = float(cand[int(np.argmax(sc))])
+    r0 = np.angle(np.exp(1j * (d - 2 * np.pi * f * delta)))
+    wr = wi * (1.0 - np.clip(np.abs(r0) / cut, 0.0, 1.0) ** 2) ** 2
+    for _ in range(8):
+        den_r = np.sum(wr[m] * f[m] ** 2)
+        if den_r <= 0:
+            break
+        new_delta = float(np.sum(wr[m] * d[m] * f[m]) / (2 * np.pi * den_r))
+        r = np.angle(np.exp(1j * (d - 2 * np.pi * f * new_delta)))
+        u = np.clip(np.abs(r) / cut, 0.0, 1.0)
+        wr = wi * (1.0 - u ** 2) ** 2
+        if abs(new_delta - delta) < 1e-10:
+            delta = new_delta
+            break
+        delta = new_delta
+    den = np.sum(wr[m] * f[m] ** 2)
+    if den <= 0:
+        return np.nan, np.inf, 0.0, np.nan
+    lead = tau0 + delta
     sigma = 1.0 / (2 * np.pi * np.sqrt(den))
     match = float(np.sum(pxx[m] * g2[m]) / max(np.sum(pxx[m]), 1e-30))
     level = float(10 * np.log10(max(np.sum(pyy[m]), 1e-30) / max(np.sum(pxx[m]), 1e-30)))
@@ -488,18 +517,18 @@ def main():
                                            "(500 µs at 1 kHz, 159 µs at 3.15 kHz).")
         st.header("Tonearm geometry (optional)")
         use_arm = st.checkbox("Overlay arm geometry and fit")
-        eff_len = st.number_input("Effective length (mm)", 150.0, 400.0, 233.15, 0.01)
+        eff_len = st.number_input("Effective length (mm)", 150.0, 400.0, 239.39, 0.01)
         p2s_mode = st.radio("Pivot position given as", ["Pivot to spindle", "Overhang"],
                             horizontal=True)
         if p2s_mode == "Pivot to spindle":
-            p2s = st.number_input("Pivot to spindle (mm)", 150.0, 400.0, 215.35, 0.01,
+            p2s = st.number_input("Pivot to spindle (mm)", 150.0, 400.0, 222.10, 0.01,
                                   help="Effective length minus overhang, not the effective length.")
         else:
-            ov = st.number_input("Overhang (mm)", -20.0, 60.0, 17.8, 0.01,
+            ov = st.number_input("Overhang (mm)", -20.0, 60.0, 17.29, 0.01,
                                  help="Stylus overhang past the spindle; pivot to spindle = "
                                       "effective length − overhang.")
             p2s = eff_len - ov
-        beta = st.number_input("Offset angle (deg)", 0.0, 40.0, 23.64, 0.01)
+        beta = st.number_input("Offset angle (deg)", 0.0, 40.0, 22.98, 0.01)
         if use_arm:
             nl = arm_nulls(eff_len, p2s, beta)
             st.caption(f"Overhang {eff_len - p2s:.2f} mm · null radii: "
