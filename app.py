@@ -959,15 +959,51 @@ def _freq_axis(x, lo, hi):
     x.minorticks_off()
 
 
+def sweep_headline(res, P):
+    """The headline results of a sweep: HTA error cards (with theory and deviation) and the small metrics."""
+    T = P.get("theory")
+    tn = res["tones"][0] if res["tones"] else None
+    fit = res["fit"]
+
+    def ang_of(tau, r_):
+        q_ = (tau - P["static_offset_us"]) * 1e-6 * (2 * np.pi * r_ * 1e-3 * P["rpm"] / 60) / (P["contact_width_um"] * 1e-6)
+        return float(np.degrees(np.arcsin(q_))) if abs(q_) <= 1.0 else float("nan")
+
+    def card(title, ang, radius, small):
+        th = theory_at(radius, T)
+        return dict(title=title, ang=ang, theory=th, dev=(ang - th) if np.isfinite(th) and np.isfinite(ang) else float("nan"),
+                    small=small, outside=bool(T is not None and not np.isfinite(th)))
+
+    cards, mets = [], []
+    if fit:
+        cards.append(card(f"HTA error · fitted delay · {fit['radius']:.1f} mm", fit["ang"], fit["radius"],
+                          f"delay {fit['tau_us']:+.3f} µs ± {fit['sd_tau_us']:.3f} (formal)"))
+        mets.append(("Constant phase", f"{fit['phi0']:+.2f}°" if fit["with_const"] else "not fitted", ""))
+        mets.append(("Fit residual", f"{fit['rms_deg']:.2f}°", f"{fit['n']} frames"))
+    else:
+        bnd = (~res["tone"]) & (res["f"] >= P["sw_fit_lo"]) & (res["f"] <= P["sw_fit_hi"])
+        if bnd.any():
+            tau_m, r_m = float(np.median(res["lead"][bnd])), float(np.median(res["rad"][bnd]))
+            cards.append(card(f"HTA error · median {P['sw_fit_lo']:g}–{P['sw_fit_hi']:g} Hz · {r_m:.1f} mm",
+                              ang_of(tau_m, r_m), r_m, f"median delay {tau_m:+.3f} µs"))
+        mets.append(("Frames", f"{len(res['t'])}", ""))
+    if tn:
+        cards.append(card(f"HTA error · lead-in tone {tn['f']:.0f} Hz · {tn['radius']:.1f} mm", tn["ang"], tn["radius"],
+                          f"delay {tn['lead']:+.2f} µs · phase {tn['phase']:+.2f}°"))
+    return cards, mets
+
+
 def make_fig_sweep(res, P, fname):
     plt.rcParams.update({"font.size": BASE_FONT, "axes.edgecolor": GRID, "axes.labelcolor": SUB,
                          "xtick.color": SUB, "ytick.color": SUB, "text.color": FG,
                          "axes.facecolor": BG, "figure.facecolor": BG})
-    fig = plt.figure(figsize=(14, 15))
-    gs = fig.add_gridspec(3, 2, hspace=0.42, wspace=0.22, top=0.91, bottom=0.07, left=0.07, right=0.97)
-    axA, axB = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])
-    axC, axD = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
-    axE = fig.add_subplot(gs[2, :])
+    fig = plt.figure(figsize=(14, 17.4))
+    gs = fig.add_gridspec(4, 2, height_ratios=[3.1, 4.2, 4.2, 4.2], hspace=0.42, wspace=0.22,
+                          top=0.985, bottom=0.05, left=0.07, right=0.97)
+    axH = fig.add_subplot(gs[0, :])
+    axA, axB = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
+    axC, axD = fig.add_subplot(gs[2, 0]), fig.add_subplot(gs[2, 1])
+    axE = fig.add_subplot(gs[3, :])
 
     def style(x, title, xl, yl):
         x.set_title(title, loc="left", fontsize=BASE_FONT, color=FG)
@@ -1088,11 +1124,41 @@ def make_fig_sweep(res, P, fname):
     cs = {"off": "no delay compensation", "static": f"known static offset {P['static_offset_us']:+.2f} µs removed",
           "fit": "delay fitted from the data" + (" with a constant phase" if P["sw_const"] else "")}[res["mode"]]
     rec = P.get("record_name")
-    fig.suptitle(f"{fname}   ·   frequency sweep\n" + (f"{rec} · " if rec and rec != CUSTOM_RECORD else "")
-                 + f"{P['rpm']:.2f} rpm · r {P['r_outer']:g} → {P['r_inner']:g} mm · "
-                 + ("R inverted (out of phase) · " if res.get("inverted") else "")
-                 + f"window {res['nseg']} samples · {cs} · contact width {P['contact_width_um']:g} µm",
-                 fontsize=BASE_FONT, color=FG, y=0.975)
+    # header: title, settings line, headline results (HTA error large, delay small)
+    axH.axis("off")
+    axH.set_xlim(0, 1)
+    axH.set_ylim(0, 1)
+    axH.text(0.0, 0.97, f"{fname}  ·  frequency sweep", fontsize=BASE_FONT + 4, color=FG, fontweight="bold", va="top")
+    axH.text(0.0, 0.84, (f"{rec} · " if rec and rec != CUSTOM_RECORD else "")
+             + f"{P['rpm']:.2f} rpm · r {P['r_outer']:g} → {P['r_inner']:g} mm", fontsize=BASE_FONT - 1, color=SUB, va="top")
+    axH.text(0.0, 0.74, ("R inverted (out of phase) · " if res.get("inverted") else "")
+             + f"window {res['nseg']} samples · {cs} · contact width {P['contact_width_um']:g} µm",
+             fontsize=BASE_FONT - 1, color=SUB, va="top")
+    tr = res.get("trim")
+    axH.text(0.0, 0.64, f"{res['fs']} Hz · {res['duration']:.1f} s · {len(res['t'])} frames accepted, "
+             f"{int(res['tone'].sum())} in constant tones"
+             + (f" · trimmed to {tr[0]:.1f}–{tr[1]:.1f} s" if tr else ""),
+             fontsize=BASE_FONT - 2, color=SUB, va="top")
+    cards, mets = sweep_headline(res, P)
+    for i_, cd in enumerate(cards):
+        x0 = 0.0 + 0.40 * i_
+        axH.text(x0, 0.49, cd["title"], fontsize=BASE_FONT - 1, color=SUB, va="top")
+        axH.text(x0, 0.42, f"{cd['ang']:+.2f}°".replace("-", "−") if np.isfinite(cd["ang"]) else "n/a",
+                 fontsize=BASE_FONT + 22, color=FG, fontweight="bold", va="top")
+        if np.isfinite(cd["theory"]):
+            axH.text(x0, 0.20, f"theory {cd['theory']:+.2f}°".replace("-", "−"), fontsize=BASE_FONT, color=FG, va="top")
+            axH.text(x0, 0.11, f"deviation {cd['dev']:+.2f}°".replace("-", "−"), fontsize=BASE_FONT + 1, color=FG,
+                     fontweight="bold", va="top")
+        elif cd["outside"]:
+            axH.text(x0, 0.20, "radius outside the theory table", fontsize=BASE_FONT - 1, color=SUB, va="top")
+        axH.text(x0, 0.02, cd["small"], fontsize=BASE_FONT - 3, color=SUB, va="top")
+    for i_, (lab, val, sub) in enumerate(mets):
+        x0 = 0.83 + 0.0 * i_
+        y0 = 0.49 - 0.27 * i_
+        axH.text(x0, y0, lab, fontsize=BASE_FONT - 2, color=SUB, va="top")
+        axH.text(x0, y0 - 0.07, val, fontsize=BASE_FONT + 5, color=FG, va="top")
+        if sub:
+            axH.text(x0, y0 - 0.19, sub, fontsize=BASE_FONT - 3, color=SUB, va="top")
     fig.text(0.01, 0.01, f"{APP_NAME} · {SCRIPT_NAME} app.py REV{REV}", fontsize=BASE_FONT - 4, color=SUB)
     return fig
 
@@ -1159,39 +1225,6 @@ def render_sweep(res, P, up):
                 "delay is measured. The HTA error is calculated from that delay in the same way as for an in-phase track.")
     tn = res["tones"][0] if res["tones"] else None
     fit, tab = res["fit"], {r_["f"]: r_ for r_ in res["table"]}
-    T = P.get("theory")
-    ang_of = lambda tau, r_: (lambda q_: float(np.degrees(np.arcsin(q_))) if abs(q_) <= 1.0 else float("nan"))(
-        (tau - P["static_offset_us"]) * 1e-6 * (2 * np.pi * r_ * 1e-3 * P["rpm"] / 60) / (P["contact_width_um"] * 1e-6))
-
-    def card(title, ang, radius, small):
-        th = theory_at(radius, T)
-        big = f"{ang:+.2f}°" if np.isfinite(ang) else "n/a"
-        dev = (f"theory {th:+.2f}° · <b>deviation {ang - th:+.2f}°</b>"
-               if np.isfinite(th) and np.isfinite(ang) else ("theory: radius outside the table" if T else ""))
-        return (f"<div style='line-height:1.25'><div style='font-size:0.85rem;opacity:0.8'>{title}</div>"
-                f"<div style='font-size:2.9rem;font-weight:600'>{big}</div>"
-                f"<div style='font-size:1.05rem'>{dev}</div>"
-                f"<div style='font-size:0.8rem;opacity:0.7'>{small}</div></div>")
-
-    c1, c2, c3, c4 = st.columns([1.3, 1.3, 0.7, 0.7])
-    if fit:
-        c1.markdown(card(f"HTA error · fitted delay · {fit['radius']:.1f} mm", fit["ang"], fit["radius"],
-                         f"delay {fit['tau_us']:+.3f} µs ± {fit['sd_tau_us']:.3f} (formal)"), unsafe_allow_html=True)
-        c3.metric("Constant phase", f"{fit['phi0']:+.2f}°" if fit["with_const"] else "not fitted")
-        c4.metric("Fit residual", f"{fit['rms_deg']:.2f}°", f"{fit['n']} frames", delta_color="off")
-    else:
-        bnd = (~res["tone"]) & (res["f"] >= P["sw_fit_lo"]) & (res["f"] <= P["sw_fit_hi"])
-        if bnd.any():
-            tau_m, r_m = float(np.median(res["lead"][bnd])), float(np.median(res["rad"][bnd]))
-            c1.markdown(card(f"HTA error · median {P['sw_fit_lo']:g}–{P['sw_fit_hi']:g} Hz · {r_m:.1f} mm",
-                             ang_of(tau_m, r_m), r_m, f"median delay {tau_m:+.3f} µs"), unsafe_allow_html=True)
-        c3.metric("Phase at 1 kHz (sweep)", f"{tab[1000]['phase']:+.2f}°" if 1000 in tab else "n/a")
-        c4.metric("Frames", f"{len(res['t'])}")
-    if tn:
-        c2.markdown(card(f"HTA error · lead-in tone {tn['f']:.0f} Hz · {tn['radius']:.1f} mm", tn["ang"], tn["radius"],
-                         f"delay {tn['lead']:+.2f} µs · phase {tn['phase']:+.2f}°"), unsafe_allow_html=True)
-    else:
-        c2.metric("Lead-in tone", "none found")
     if fit and fit["rms_deg"] > 2.0:
         st.warning(f"The phase does not follow a straight line against frequency in the fit band "
                    f"(residual {fit['rms_deg']:.1f}°). The L/R difference is then not a plain delay. "
