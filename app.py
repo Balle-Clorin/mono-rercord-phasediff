@@ -831,10 +831,14 @@ def analyse_sweep(path, P, progress=None):
     t1 = P["t_inner"] if P["t_inner"] > 0 else i1 / fs
     rad = P["r_outer"] + (P["r_inner"] - P["r_outer"]) * (t - t0) / (t1 - t0)
     v = 2 * np.pi * rad * 1e-3 * P["rpm"] / 60
+    if fit:   # HTA error that corresponds to the fitted delay, at the median radius of the fit frames
+        r_fit = float(np.median(rad[fit_band]))
+        s_fit = (fit["tau_us"] - P["static_offset_us"]) * 1e-6 * (2 * np.pi * r_fit * 1e-3 * P["rpm"] / 60) \
+            / (P["contact_width_um"] * 1e-6)
+        fit["radius"] = r_fit
+        fit["ang"] = float(np.degrees(np.arcsin(s_fit))) if abs(s_fit) <= 1.0 else float("nan")
     sd_ = (lead - P["static_offset_us"]) * 1e-6 * v / (P["contact_width_um"] * 1e-6)
     ang = np.where(np.abs(sd_) <= 1.0, np.degrees(np.arcsin(np.clip(sd_, -1, 1))), np.nan)
-    if inverted:
-        ang = np.full(len(ang), np.nan)       # the lateral HTA model does not apply to vertical modulation
 
     # smoothed copies (sweep frames only; tone frames stay raw)
     n_s = int(P["sw_smooth"])
@@ -978,9 +982,8 @@ def make_fig_sweep(res, P, fname):
 
     # E: tracking angle (or, for an out-of-phase track, the time lead) against radius, coloured by frequency
     band = (f >= P["fmin"]) & (f <= P["fmax"])
-    inv = res.get("inverted", False)
-    yv = res["lead"] if inv else res["ang"]
-    ys = res["lead_s"] if inv else res["ang_s"]
+    yv = res["ang"]
+    ys = res["ang_s"]
     mk = band & np.isfinite(yv)
     if mk.any():
         from matplotlib.colors import LogNorm
@@ -994,18 +997,11 @@ def make_fig_sweep(res, P, fname):
     axE.axhline(0, color=GRID, lw=1.4)
     rr = res["rad"]
     axE.set_xlim(min(rr.min(), rr.max()) - 1.0, max(rr.min(), rr.max()) + 1.0)
-    if inv:
-        if P.get("ylim_time"):
-            axE.set_ylim(*P["ylim_time"])
-        style(axE, f"Time lead against groove radius, {P['fmin']:g}–{P['fmax']:g} Hz (out-of-phase track, R inverted: "
-                   "this is not a horizontal tracking angle; each radius is measured at a different frequency)",
-              "groove radius (mm)", "µs")
-    else:
-        if P.get("ylim_track"):
-            axE.set_ylim(*P["ylim_track"])
-        style(axE, f"Tracking angle from the time lead against groove radius, {P['fmin']:g}–{P['fmax']:g} Hz "
-                   "(positive = R leads; each radius is measured at a different frequency)",
-              "groove radius (mm)", "degrees")
+    if P.get("ylim_track"):
+        axE.set_ylim(*P["ylim_track"])
+    style(axE, f"Tracking angle from the time lead against groove radius, {P['fmin']:g}–{P['fmax']:g} Hz "
+               "(positive = R leads; each radius is measured at a different frequency)",
+          "groove radius (mm)", "degrees")
 
     cs = {"off": "no delay compensation", "static": f"known static offset {P['static_offset_us']:+.2f} µs removed",
           "fit": "delay fitted from the data" + (" with a constant phase" if P["sw_const"] else "")}[res["mode"]]
@@ -1040,7 +1036,8 @@ so harmonics and tracking distortion cannot disturb the phase.
 
 **Out-of-phase tracks (vertical modulation).** R and L are then in antiphase. With *R polarity* on
 Auto-detect (or Inverted) the app turns R round first, so what remains is the delay between the channels. The
-tracking-angle model is for lateral modulation, so for such a track the plot shows the time lead instead of an angle.
+tracking angle is then calculated from that delay exactly as for an in-phase track: the two contact points are
+the same distance apart along the groove whichever way the groove is modulated.
 
 **Radius.** The groove radius at the start and end of the track, and the file times that belong to them
 (sidebar, *Record*), are used for the radius of every frame and for the tracking angle. Include the lead-in
@@ -1075,15 +1072,19 @@ def render_sweep(res, P, up):
                + (f"; {res['n_dropped']} frames that did not follow the frequency track were removed." if res["n_dropped"] else "."))
     if res.get("inverted"):
         st.info("Out-of-phase track: R is about 180° from L, so R was inverted before the analysis and only the "
-                "delay is measured. The time lead is shown against radius; it is not a horizontal tracking angle.")
+                "delay is measured. The HTA error is calculated from that delay in the same way as for an in-phase track.")
     tn = res["tones"][0] if res["tones"] else None
     fit, tab = res["fit"], {r_["f"]: r_ for r_ in res["table"]}
     c1, c2, c3, c4 = st.columns(4)
     c1.metric(f"Lead-in tone {tn['f']:.0f} Hz" if tn else "Lead-in tone",
               f"{tn['lead']:+.2f} µs" if tn else "none found",
-              f"{tn['phase']:+.2f}°" if tn else None, delta_color="off")
+              (f"{tn['phase']:+.2f}° · HTA {tn['ang']:+.2f}°" if np.isfinite(tn["ang"]) else f"{tn['phase']:+.2f}°")
+              if tn else None, delta_color="off")
     if fit:
-        c2.metric("Fitted delay", f"{fit['tau_us']:+.3f} µs", f"± {fit['sd_tau_us']:.3f} (formal)", delta_color="off")
+        c2.metric("Fitted delay", f"{fit['tau_us']:+.3f} µs",
+                  f"± {fit['sd_tau_us']:.3f} (formal)"
+                  + (f" · HTA {fit['ang']:+.2f}° at {fit['radius']:.1f} mm" if np.isfinite(fit["ang"]) else ""),
+                  delta_color="off")
         c3.metric("Constant phase", f"{fit['phi0']:+.2f}°" if fit["with_const"] else "not fitted")
         c4.metric("Fit residual", f"{fit['rms_deg']:.2f}°", f"{fit['n']} frames", delta_color="off")
     else:
@@ -1131,9 +1132,8 @@ def render_sweep(res, P, up):
                        "within 0.8 % for at least 10 frames.")
     st.caption(f"HTA error: sin(error) = (lead − static offset {P['static_offset_us']:+.2f} µs) × groove speed / "
                f"contact width {P['contact_width_um']:g} µm, at the radius shown; positive = R leads. "
-               + ("Not given for an out-of-phase track." if res.get("inverted") else
-                  "It assumes the whole delay is tracking geometry, so the bass octaves are noisy and the "
-                  "treble octaves include cartridge differences."))
+               + "It assumes the whole delay is tracking geometry, so the bass octaves are noisy and the "
+                 "treble octaves include cartridge differences.")
     d1, d2 = st.columns(2)
     stem = os.path.splitext(up.name)[0]
     d1.download_button("Plot (PNG)", buf.getvalue(), f"{stem}_sweep.png", "image/png")
