@@ -26,6 +26,13 @@ A pure tone is unambiguous only within half a period (+-500 us at 1 kHz, +-159 u
 The file is read block by block with soundfile, so a 30 minute 48 kHz side needs only
 a few tens of MB of working memory for the audio.
 
+Frequency sweep mode (REV8): the instantaneous frequency is tracked frame by frame from the signal itself
+(a constant lead-in tone such as 1 kHz is recognised automatically, no sweep law is assumed).  Only the
+fundamental is measured, so harmonics cannot disturb the phase.  Phase R-L and the time lead
+(phase / (360 f)) are shown against frequency; a pure delay is a straight phase line through the origin
+(constant lead), a fixed phase error is a constant phase (lead falling as 1/f).  Optional delay compensation
+subtracts 360*f*delay (a known static offset, or a robust fit, optionally with a constant phase term).
+
 Tracking error model (experimental, see the "Method and limits" box in the app):
 the two groove-wall contact points are w apart across the stylus.  A horizontal
 tracking error d rotates that axis, displacing the contact points by w*sin(d)
@@ -56,11 +63,15 @@ from scipy import signal
 
 # ---------------------------------------------------------------- constants
 SCRIPT_NAME = "mono_lp_channel_timing"
-REV = 7          # REV7: fit the manual arm curve to the data (static offset only fitted on request); REV6: two arm-geometry curves, SME V optimal and manual; REV5: robust phase fit, harmonic and distortion bins are rejected; REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
+REV = 8          # REV8: frequency sweep mode (tracked frequency, phase and lead against frequency, delay compensation); REV7: fit the manual arm curve to the data (static offset only fitted on request); REV6: two arm-geometry curves, SME V optimal and manual; REV5: robust phase fit, harmonic and distortion bins are rejected; REV4: optional smoothing of the tracking-error plot; REV3: record presets; REV2: level-weighted estimator
 RECORD_PRESETS = {                       # name: (outer radius mm, inner radius mm)
     "AP Ellington Masterpieces, side 1": (144.0, 64.0),
     "Sperling 1 kHz": (146.0, 57.5),
     "ClearAudio Trackability 3150 Hz": (127.0, 69.0),
+}
+SWEEP_PRESETS = {                        # frequency sweep tracks: name: (outer radius mm, inner radius mm)
+    "ClearAudio TRS-1007, track 3: 1 kHz pilot + sweep 20 Hz - 20 kHz (in phase)": (132.0, 127.0),
+    "ClearAudio TRS-1007, track 4: 1 kHz pilot + sweep 20 Hz - 20 kHz (out of phase)": (126.0, 120.5),
 }
 CUSTOM_RECORD = "Custom (enter radii)"
 APP_NAME = "Mono record channel timing"
@@ -248,55 +259,54 @@ def closed_nulls(L, D, beta_deg):
 
 
 def fit_arm(rad, lead_us, P, free=("overhang", "angle"), fit_offset=True, plausible=True):
-    """Fit arm geometry to the measured time lead:  lead = c0 + (w/v) sin(geometric error).
+    """Fit arm geometry to the measured tracking angle IN DEGREES (the plotted quantity).
+    measured angle = asin((lead - c0) * v / w),  model = geometric error E(r; L, D, beta).
     free: any of 'overhang' (pivot to spindle D), 'angle' (offset angle), 'length' (effective length).
-    The contact width w is taken from P and stays fixed, so the amplitude of the curve is set by the
-    geometry. c0 is the static offset (fitted, or P['static_offset_us'] if fit_offset is False).
-    Returns dict(L, D, beta, offset_us, rms_us, rms0_us, n, nulls, edge) or None."""
+    The contact width w is taken from the settings and stays fixed. c0 is the static offset in us
+    (fitted when fit_offset, otherwise the value given). Residuals are squared (least squares).
+    Returns dict(L, D, beta, offset_us, rms_deg, rms0_deg, sd, n, nulls, edge, plausible) or None."""
     from scipy.optimize import least_squares
     rad, lead_us = np.asarray(rad, float), np.asarray(lead_us, float)
     ok = np.isfinite(rad) & np.isfinite(lead_us)
-    if ok.sum() < 6 or not free:
+    if ok.sum() < 6 or (not free and not fit_offset):
         return None
     r, y = rad[ok], lead_us[ok]
     v = 2 * np.pi * r * 1e-3 * P["rpm"] / 60
     w = P["contact_width_um"] * 1e-6
     flip = bool(P.get("flip_geo"))
-    L0, D0, B0 = P["eff_length"], P["pivot_spindle"], P["offset_angle"]
+    L0, D0, B0, static0 = P["eff_length"], P["pivot_spindle"], P["offset_angle"], P["static_offset_us"]
+    geo = lambda rr, L, D, B: geo_err_params(rr, L, D, B, flip)
 
     def unpack(x):
         i, L, D, B = 0, L0, D0, B0
         if "length" in free:
             L = x[i]; i += 1
         if "overhang" in free:
-            D = L - x[i]; i += 1        # parameter is the overhang, so D follows L
+            D = L - x[i]; i += 1
         elif "length" in free:
-            D = D0 - (L0 - L)           # keep the overhang when only the length is free
+            D = D0 - (L0 - L)
         if "angle" in free:
-            B = x[i]
-        return L, D, B
+            B = x[i]; i += 1
+        return L, D, B, (x[i] if fit_offset else static0)
 
-    def pred(x):
-        L, D, B = unpack(x)
-        return w * np.sin(np.radians(geo_err_params(r, L, D, B, flip))) / v * 1e6
+    def meas_deg(c0):
+        return np.degrees(np.arcsin(np.clip((y - c0) * 1e-6 * v / w, -1.0, 1.0)))
 
-    def penalty(x):
-        """Soft constraint (in us per mm): both nulls inside realistic windows."""
+    def penalty(L, D, B):
         if not plausible:
             return 0.0
-        L, D, B = unpack(x)
         nl = closed_nulls(L, D, B)
         if nl is None:
-            return 50.0
+            return 5.0
         (a1, b1), (a2, b2) = NULL_WINDOWS
         n1, n2 = nl
-        return 0.5 * (max(0, a1 - n1) + max(0, n1 - b1) + max(0, a2 - n2) + max(0, n2 - b2))
+        return 0.05 * (max(0, a1 - n1) + max(0, n1 - b1) + max(0, a2 - n2) + max(0, n2 - b2))   # deg per mm
 
     def resid(x):
-        p = pred(x)
-        c0 = float(np.mean(y - p)) if fit_offset else P["static_offset_us"]
-        return np.append(y - p - c0, penalty(x))
+        L, D, B, c0 = unpack(x)
+        return np.append(meas_deg(c0) - geo(r, L, D, B), penalty(L, D, B))
 
+    names = [f for f in ("length", "overhang", "angle") if f in free]
     lo, hi, base = [], [], []
     if "length" in free:
         lo.append(150.0); hi.append(400.0); base.append(L0)
@@ -304,44 +314,48 @@ def fit_arm(rad, lead_us, P, free=("overhang", "angle"), fit_offset=True, plausi
         lo.append(0.0); hi.append(45.0); base.append(L0 - D0)
     if "angle" in free:
         lo.append(5.0); hi.append(45.0); base.append(B0)
-    starts = [np.array(base)]
-    grid_ov, grid_b = (5, 12, 18, 25, 32), (12, 18, 24, 30, 36)
-    for ov in (grid_ov if "overhang" in free else (None,)):
-        for b in (grid_b if "angle" in free else (None,)):
+    if fit_offset:
+        lo.append(-30.0); hi.append(30.0); base.append(static0)
+    starts = []
+    for ov in ((None,) + ((5, 12, 18, 25, 32) if "overhang" in free else ())):
+        for b in ((None,) + ((12, 18, 24, 30, 36) if "angle" in free else ())):
             x = list(base)
-            j = 0
-            if "length" in free:
-                j += 1
+            j = 1 if "length" in free else 0
             if "overhang" in free:
-                x[j] = ov; j += 1
-            if "angle" in free:
+                if ov is not None:
+                    x[j] = ov
+                j += 1
+            if "angle" in free and b is not None:
                 x[j] = b
             starts.append(np.array(x, float))
     best = None
     for x0 in starts:
-        try:
-            sol = least_squares(resid, np.clip(x0, lo, hi), bounds=(lo, hi), x_scale=1.0)
-        except Exception:
-            continue
-        if np.all(np.isfinite(sol.fun)) and (best is None or sol.cost < best.cost):
-            best = sol
+        for c_start in ((x0[-1],) if not fit_offset else (x0[-1], 3.0, 7.0)):
+            xs = x0.copy()
+            if fit_offset:
+                xs[-1] = c_start
+            try:
+                sol = least_squares(resid, np.clip(xs, lo, hi), bounds=(lo, hi))
+            except Exception:
+                continue
+            if np.all(np.isfinite(sol.fun)) and (best is None or sol.cost < best.cost):
+                best = sol
     if best is None:
         return None
-    L, D, B = unpack(best.x)
-    c0 = float(np.mean(y - pred(best.x))) if fit_offset else float(P["static_offset_us"])
+    L, D, B, c0 = unpack(best.x)
     rms = float(np.sqrt(np.mean(best.fun[:-1] ** 2)))
     r0 = resid(np.array(base))[:-1]
-    edge = [n for n, xv, l, h in zip([f for f in ("length", "overhang", "angle") if f in free],
-                                    best.x, lo, hi) if abs(xv - l) < 1e-3 or abs(xv - h) < 1e-3]
-    names = [f for f in ("length", "overhang", "angle") if f in free]
+    pn = names + (["offset"] if fit_offset else [])
     try:
         cov = rms ** 2 * np.linalg.inv(best.jac[:-1].T @ best.jac[:-1])
-        sd = {n_: float(np.sqrt(max(cov[i, i], 0.0))) for i, n_ in enumerate(names)}
+        sd = {n_: float(np.sqrt(max(cov[i, i], 0.0))) for i, n_ in enumerate(pn)}
     except np.linalg.LinAlgError:
-        sd = {n_: float("nan") for n_ in names}
-    return dict(L=float(L), D=float(D), beta=float(B), offset_us=c0, rms_us=rms, sd=sd,
-                rms0_us=float(np.sqrt(np.mean(r0 ** 2))), n=int(ok.sum()),
-                nulls=arm_nulls(L, D, B), edge=edge, plausible=bool(plausible))
+        sd = {n_: float("nan") for n_ in pn}
+    edge = [n_ for n_, xv, l, h in zip(pn, best.x, lo, hi) if abs(xv - l) < 1e-3 or abs(xv - h) < 1e-3]
+    return dict(L=float(L), D=float(D), beta=float(B), offset_us=float(c0), rms_deg=rms, sd=sd,
+                rms0_deg=float(np.sqrt(np.mean(r0 ** 2))), n=int(ok.sum()), edge=edge,
+                nulls=closed_nulls(L, D, B), plausible=bool(plausible))
+
 
 
 def analyse(path, P, progress=None):
@@ -608,7 +622,518 @@ def csv_bytes(res, kind):
     return out.getvalue().encode()
 
 
+# ---------------------------------------------------------------- sweep mode
+OCTAVE_TABLE = [125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+
+
+def _peak_pos(y3):
+    """Sub-bin position (-0.5 ... +0.5 around the centre point) of a peak from three points."""
+    d = y3[0] - 2.0 * y3[1] + y3[2]
+    if d >= 0 or y3[1] < max(y3[0], y3[2]):
+        return 0.0
+    return float(np.clip(0.5 * (y3[0] - y3[2]) / d, -0.5, 0.5))
+
+
+def _wrap_deg(x):
+    return (np.asarray(x, dtype=float) + 180.0) % 360.0 - 180.0
+
+
+def _ref_delay(f, ph_deg, max_lag_us):
+    """Delay (s) that the largest share of (f, phase) points agrees with; used only to choose the
+    2*pi branch of every phase, so that phase can be unwrapped without following the sweep."""
+    phr = np.radians(ph_deg)
+    cand = np.arange(-max_lag_us, max_lag_us + 1e-9, 0.25) * 1e-6
+    sc = np.empty(len(cand))
+    for i in range(0, len(cand), 100):
+        c = cand[i:i + 100]
+        sc[i:i + 100] = np.cos(phr[None, :] - 2 * np.pi * f[None, :] * c[:, None]).sum(axis=1)
+    tau = float(cand[int(np.argmax(sc))])
+    for _ in range(5):
+        r = np.angle(np.exp(1j * (phr - 2 * np.pi * f * tau)))
+        tau += float(np.sum(f * r) / (2 * np.pi * np.sum(f * f)))
+    return tau
+
+
+def fit_delay(f, ph_deg, with_const):
+    """Robust (Tukey) line fit  phase = phi0 + 360*f*tau  to unwrapped phase.  Returns tau in us,
+    phi0 in degrees (0 if not fitted), formal 1-sigma of both, rms residual in degrees, n."""
+    x = 360.0 * f * 1e-6                                       # degrees per us
+    A = np.column_stack([np.ones_like(x), x]) if with_const else x[:, None]
+    w = np.ones(len(x))
+    coef = np.zeros(A.shape[1])
+    s = 1.0
+    for _ in range(12):
+        sw = np.sqrt(w)
+        coef = np.linalg.lstsq(A * sw[:, None], ph_deg * sw, rcond=None)[0]
+        r = ph_deg - A @ coef
+        s = max(1.4826 * np.median(np.abs(r - np.median(r))), 0.3)
+        u = np.clip(np.abs(r) / (4.685 * s), 0.0, 1.0)
+        w = (1.0 - u ** 2) ** 2
+    r = ph_deg - A @ coef
+    dof = max(float(np.sum(w)) - A.shape[1], 1.0)
+    s2 = float(np.sum(w * r ** 2)) / dof
+    try:
+        cov = np.linalg.inv(A.T @ (A * w[:, None])) * s2
+        sd = np.sqrt(np.maximum(np.diag(cov), 0.0))
+    except np.linalg.LinAlgError:
+        sd = np.full(A.shape[1], np.nan)
+    tau, sd_tau = float(coef[-1]), float(sd[-1])
+    phi0, sd_phi0 = (float(coef[0]), float(sd[0])) if with_const else (0.0, 0.0)
+    rms = float(np.sqrt(np.sum(w * r ** 2) / max(np.sum(w), 1e-12)))
+    return dict(tau_us=tau, sd_tau_us=sd_tau, phi0=phi0, sd_phi0=sd_phi0, rms_deg=rms, n=int(np.sum(w > 0.05)),
+                with_const=bool(with_const))
+
+
+def find_tone_runs(t, f, hop_s, min_len=10, tol=0.008, f_min=200.0):
+    """Runs of consecutive frames at one constant frequency (a lead-in tone), as index ranges.
+    The tolerance (0.8 %) lets a tone through that wobbles once per revolution from an off-centre record.
+    Below f_min the frequency resolution is too coarse to tell a tone from a slow sweep."""
+    runs, i, n = [], 0, len(f)
+    while i < n:
+        j, lo, hi = i, f[i], f[i]
+        while j + 1 < n and (t[j + 1] - t[j]) < 2.5 * hop_s:
+            lo2, hi2 = min(lo, f[j + 1]), max(hi, f[j + 1])
+            if (hi2 - lo2) > tol * 0.5 * (hi2 + lo2):
+                break
+            lo, hi, j = lo2, hi2, j + 1
+        if j - i + 1 >= min_len and 0.5 * (lo + hi) >= f_min:
+            runs.append((i, j))
+            i = j + 1
+        else:
+            i += 1
+    return runs
+
+
+def analyse_sweep(path, P, progress=None):
+    """Track the instantaneous frequency of a mono sweep (and any constant lead-in tone) frame by frame
+    and measure the L/R phase at that frequency.  Only the fundamental is measured, so harmonics
+    cannot disturb the result.  Phase = arg(R conj L), positive = R leads; lead = phase / (360 f)."""
+    with sf.SoundFile(path) as fh:
+        fs, nfr, nch = fh.samplerate, fh.frames, fh.channels
+        if nch < 2:
+            raise ValueError("The file must be stereo (two channels).")
+        i0 = int(P["start"] * fs)
+        i1 = nfr if P["end"] <= 0 else min(nfr, int(P["end"] * fs))
+        nseg = int(P["sw_nseg"])
+        hop = nseg // 2
+        nf = (i1 - i0 - nseg) // hop + 1
+        if nf < 10:
+            raise ValueError("The analysed span is too short for the chosen window.")
+        win = signal.get_window("hann", nseg)
+        df = fs / nseg
+        nbin = nseg // 2 + 1
+        klo = max(2, int(np.ceil(P["sw_flo"] / df)))
+        khi = min(nbin - 3, int(min(P["sw_fhi"], 0.45 * fs) / df))
+        cols, f_prev, G = [], None, 64
+        for g0 in range(0, nf, G):
+            g1 = min(nf, g0 + G)
+            need = (g1 - g0 - 1) * hop + nseg
+            fh.seek(i0 + g0 * hop)
+            d = fh.read(need, dtype="float64", always_2d=True)
+            if d.shape[0] < need:
+                break
+            W = np.lib.stride_tricks.sliding_window_view(d, nseg, axis=0)[::hop][:g1 - g0]
+            lw, rw = W[:, 0, :], W[:, 1, :]
+            rms = np.sqrt(np.mean((lw ** 2 + rw ** 2) / 2, axis=1))
+            X = np.fft.rfft(lw * win, axis=1)
+            Y = np.fft.rfft(rw * win, axis=1)
+            pxx, pyy = X.real ** 2 + X.imag ** 2, Y.real ** 2 + Y.imag ** 2
+            pxy = np.conj(X) * Y
+            del W, lw, rw, d
+            for j in range(g1 - g0):
+                k = g0 + j
+                rms_db = 20 * np.log10(max(rms[j], 1e-12))
+                s = pxx[j] + pyy[j]
+                seg = s[klo:khi + 1]
+                kp = klo + int(np.argmax(seg))
+                prom = 10 * np.log10(max(s[kp], 1e-30) / max(np.median(seg), 1e-30))
+                if rms_db < P["silence_db"] or prom < P["sw_prom"] or kp <= klo + 1 or kp >= khi - 1:
+                    continue
+                kf = kp + _peak_pos(np.log(np.maximum(s[kp - 1:kp + 2], 1e-30)))
+                f0 = kf * df
+                move = 0.0 if f_prev is None else min(0.15, abs(f0 - f_prev) / f0)
+                f_prev = f0
+                hw = max(4, int(np.ceil(max(P["sw_band"], 2.0 * move) * kf)))
+                a, b = max(1, kp - hw), min(nbin, kp + hw + 1)
+                sxy, sxx, syy = pxy[j, a:b].sum(), pxx[j, a:b].sum(), pyy[j, a:b].sum()
+                match = float(abs(sxy) ** 2 / max(sxx * syy, 1e-30))
+                if match < P["sw_match"]:
+                    continue
+                cols.append((i0 / fs + (k * hop + nseg / 2) / fs, f0, float(np.degrees(np.angle(sxy))), match,
+                             float(10 * np.log10(max(syy, 1e-30) / max(sxx, 1e-30))), float(prom), float(rms_db)))
+            if progress:
+                progress.progress(min(1.0, g1 / nf), text=f"Frame {g1} / {nf}")
+    if len(cols) < 10:
+        raise ValueError("Too few usable frames. Lower the minimum prominence or signal match, "
+                         "or check the analysed span and the silence threshold.")
+    a = np.array(cols)
+    lnf = np.log(a[:, 1])
+    keep = np.ones(len(a), dtype=bool)
+    for i in range(len(a)):                              # consistent with the frames before or after it?
+        before, after = lnf[max(0, i - 5):i], lnf[i + 1:i + 6]
+        seen, fits = False, False
+        for nb in (before, after):
+            if len(nb) >= 3:
+                seen = True
+                fits = fits or abs(lnf[i] - np.median(nb)) < 0.3
+        if seen and not fits:
+            keep[i] = False
+    n_dropped = int((~keep).sum())
+    a = a[keep]
+    if len(a) < 10:
+        raise ValueError("Too few usable frames after removing frames that do not follow the frequency track.")
+    t, f, ph0, match, lev, prom, rmsd = (a[:, i] for i in range(7))
+    hop_s = hop / fs
+
+    # constant-frequency lead-in tones
+    tone = np.zeros(len(t), dtype=bool)
+    runs = find_tone_runs(t, f, hop_s)
+    for i_, j_ in runs:
+        tone[i_:j_ + 1] = True
+
+    # out-of-phase track (vertical modulation): R is 180 degrees from L, which is not a delay
+    pol = P.get("sw_pol", "auto")
+    if pol == "auto":
+        bp = (f >= 250) & (f <= 2000)
+        if bp.sum() < 5:
+            bp = f < 4000
+        if bp.sum() < 5:
+            bp = np.ones(len(f), dtype=bool)
+        inverted = bool(abs(np.degrees(np.angle(np.mean(np.exp(1j * np.radians(ph0[bp])))))) > 90.0)
+    else:
+        inverted = pol == "inverted"
+    if inverted:
+        ph0 = _wrap_deg(ph0 + 180.0)
+
+    # choose the 2*pi branch of every phase from one reference delay (no sequential unwrapping)
+    fit_band = (f >= P["sw_fit_lo"]) & (f <= P["sw_fit_hi"]) & ~tone
+    if fit_band.sum() < 5:
+        fit_band = ~tone if (~tone).sum() >= 5 else np.ones(len(t), dtype=bool)
+    tau0 = _ref_delay(f[fit_band], ph0[fit_band], P["max_lag_us"])
+    ph = 360.0 * f * tau0 + _wrap_deg(ph0 - 360.0 * f * tau0)           # degrees, unwrapped
+    lead = ph / (360.0 * f) * 1e6                                        # us, positive = R leads
+
+    # delay (phase slope) compensation
+    mode = P["sw_comp"]
+    fit = None
+    if mode == "fit":
+        fit = fit_delay(f[fit_band], ph[fit_band], P["sw_const"])
+        tau_c = fit["tau_us"]
+    elif mode == "static":
+        tau_c = float(P["static_offset_us"])
+    else:
+        tau_c = 0.0
+    ph_c = ph - 360.0 * f * tau_c * 1e-6
+    lead_c = ph_c / (360.0 * f) * 1e6
+
+    # radius and tracking angle (same model as the block mode)
+    t0 = P["t_outer"]
+    t1 = P["t_inner"] if P["t_inner"] > 0 else i1 / fs
+    rad = P["r_outer"] + (P["r_inner"] - P["r_outer"]) * (t - t0) / (t1 - t0)
+    v = 2 * np.pi * rad * 1e-3 * P["rpm"] / 60
+    sd_ = (lead - P["static_offset_us"]) * 1e-6 * v / (P["contact_width_um"] * 1e-6)
+    ang = np.where(np.abs(sd_) <= 1.0, np.degrees(np.arcsin(np.clip(sd_, -1, 1))), np.nan)
+    if inverted:
+        ang = np.full(len(ang), np.nan)       # the lateral HTA model does not apply to vertical modulation
+
+    # smoothed copies (sweep frames only; tone frames stay raw)
+    n_s = int(P["sw_smooth"])
+    idx = np.where(~tone)[0]
+
+    def sm(y):
+        out = np.full(len(y), np.nan)
+        out[idx] = smooth_curve(y[idx], n_s, "median")
+        return out
+
+    # lead-in tone summaries
+    tones = []
+    for i_, j_ in runs:
+        sl = slice(i_, j_ + 1)
+        tones.append(dict(t0=float(t[i_]), t1=float(t[j_]), f=float(np.median(f[sl])), n=j_ - i_ + 1,
+                          phase=float(np.median(ph[sl])), lead=float(np.median(lead[sl])),
+                          lead_sd=float(np.std(lead[sl])), radius=float(np.mean(rad[sl]))))
+
+    # octave table from the sweep frames
+    table = []
+    for fc in OCTAVE_TABLE:
+        mk = (~tone) & (f >= fc / 2 ** (1 / 6)) & (f < fc * 2 ** (1 / 6))
+        if mk.sum() >= 2:
+            table.append(dict(f=fc, n=int(mk.sum()), phase=float(np.median(ph[mk])), lead=float(np.median(lead[mk])),
+                              phase_c=float(np.median(ph_c[mk])), lead_c=float(np.median(lead_c[mk])),
+                              radius=float(np.mean(rad[mk]))))
+    return dict(fs=fs, duration=nfr / fs, t=t, f=f, ph=ph, ph_c=ph_c, lead=lead, lead_c=lead_c, lev=lev,
+                match=match, prom=prom, rad=rad, ang=ang, tone=tone, tones=tones, fit=fit, tau_c=tau_c,
+                tau0=tau0 * 1e6, table=table, mode=mode, t1=t1, hop_s=hop_s, nseg=nseg,
+                ph_s=sm(ph), lead_s=sm(lead), ph_c_s=sm(ph_c), lead_c_s=sm(lead_c), lev_s=sm(lev), ang_s=sm(ang),
+                n_fit=int(fit_band.sum()), n_dropped=n_dropped, inverted=inverted)
+
+
+def _freq_axis(x, lo, hi):
+    x.set_xscale("log")
+    x.set_xlim(lo, hi)
+    ticks = [v for v in (20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000) if lo <= v <= hi]
+    x.set_xticks(ticks)
+    x.set_xticklabels([f"{v / 1000:g}k" if v >= 1000 else f"{v}" for v in ticks])
+    x.minorticks_off()
+
+
+def make_fig_sweep(res, P, fname):
+    plt.rcParams.update({"font.size": BASE_FONT, "axes.edgecolor": GRID, "axes.labelcolor": SUB,
+                         "xtick.color": SUB, "ytick.color": SUB, "text.color": FG,
+                         "axes.facecolor": BG, "figure.facecolor": BG})
+    fig = plt.figure(figsize=(14, 15))
+    gs = fig.add_gridspec(3, 2, hspace=0.42, wspace=0.22, top=0.91, bottom=0.07, left=0.07, right=0.97)
+    axA, axB = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])
+    axC, axD = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
+    axE = fig.add_subplot(gs[2, :])
+
+    def style(x, title, xl, yl):
+        x.set_title(title, loc="left", fontsize=BASE_FONT, color=FG)
+        x.set_xlabel(xl)
+        x.set_ylabel(yl)
+        x.grid(True, color=GRID, lw=0.8)
+        x.set_axisbelow(True)
+        for s_ in ("top", "right"):
+            x.spines[s_].set_visible(False)
+
+    t, f, tone = res["t"], res["f"], res["tone"]
+    sw = ~tone
+    flo, fhi = max(10.0, float(np.min(f)) * 0.9), float(np.max(f)) * 1.1
+    comp = res["mode"] != "off"
+    tc = res["tau_c"]
+
+    # A: tracked frequency against time
+    axA.semilogy(t[sw], f[sw], ".", color=BLUE, ms=3)
+    if tone.any():
+        axA.semilogy(t[tone], f[tone], ".", color=ORANGE, ms=4)
+    for tn in res["tones"]:
+        axA.text(tn["t0"], tn["f"], f"  {tn['f']:.0f} Hz tone", color=ORANGE, fontsize=BASE_FONT - 3, va="bottom")
+    axA.invert_xaxis()
+    style(axA, "Tracked frequency (blue sweep, orange constant tone)", "file time (s)", "Hz")
+
+    # B: level difference
+    axB.plot(f[sw], res["lev"][sw], ".", color=BLUE, ms=3, alpha=0.3)
+    axB.plot(f, res["lev_s"], color=BLUE, lw=1.8)
+    for tn in res["tones"]:
+        m_ = tone & (np.abs(f - tn["f"]) < 0.01 * tn["f"])
+        axB.plot([tn["f"]], [np.median(res["lev"][m_])], "D", color=ORANGE, ms=8, mec="black")
+    axB.axhline(0, color=GRID, lw=1.4)
+    _freq_axis(axB, flo, fhi)
+    v_ = res["lev_s"][np.isfinite(res["lev_s"])]
+    if len(v_):
+        lo_, hi_ = np.percentile(v_, [1, 99])
+        pad = max(0.5, 0.3 * (hi_ - lo_))
+        axB.set_ylim(min(lo_, 0) - pad, max(hi_, 0) + pad)
+    style(axB, "Level R − L  (positive = R louder)", "frequency (Hz)", "dB")
+
+    # C: phase against frequency
+    axC.plot(f[sw], res["ph"][sw], ".", color=BLUE, ms=3, alpha=0.3)
+    axC.plot(f, res["ph_s"], color=BLUE, lw=1.8, label="measured")
+    if comp:
+        axC.plot(f[sw], res["ph_c"][sw], ".", color=GREEN, ms=3, alpha=0.3)
+        axC.plot(f, res["ph_c_s"], color=GREEN, lw=1.8, label=f"delay of {tc:+.2f} µs removed")
+    fit = res["fit"]
+    if fit:
+        ff = np.geomspace(max(flo, P["sw_fit_lo"]), min(fhi, P["sw_fit_hi"]), 60)
+        axC.plot(ff, fit["phi0"] + 360 * ff * fit["tau_us"] * 1e-6, color=ORANGE, lw=1.4, ls="--",
+                 label="fitted delay line")
+    for tn in res["tones"]:
+        axC.plot([tn["f"]], [tn["phase"]], "D", color=ORANGE, ms=8, mec="black")
+        axC.annotate(f"{tn['phase']:+.2f}°", (tn["f"], tn["phase"]), xytext=(6, 8), textcoords="offset points",
+                     color=FG, fontsize=BASE_FONT - 2)
+    axC.axhline(0, color=GRID, lw=1.4)
+    _freq_axis(axC, flo, fhi)
+    if P.get("ylim_phase"):
+        axC.set_ylim(*P["ylim_phase"])
+    axC.legend(loc="upper left", fontsize=BASE_FONT - 4, facecolor=BG, edgecolor=GRID, labelcolor=FG)
+    style(axC, "Phase R − L against frequency  (positive = R leads)", "frequency (Hz)", "degrees")
+
+    # D: lead time against frequency
+    axD.plot(f[sw], res["lead"][sw], ".", color=BLUE, ms=3, alpha=0.3)
+    axD.plot(f, res["lead_s"], color=BLUE, lw=1.8, label="measured")
+    if comp:
+        axD.plot(f[sw], res["lead_c"][sw], ".", color=GREEN, ms=3, alpha=0.3)
+        axD.plot(f, res["lead_c_s"], color=GREEN, lw=1.8, label="after delay removal")
+    if comp and tc != 0:
+        axD.axhline(tc, color=ORANGE, lw=1.4, ls="--", label=f"removed delay {tc:+.2f} µs")
+    for tn in res["tones"]:
+        axD.plot([tn["f"]], [tn["lead"]], "D", color=ORANGE, ms=8, mec="black")
+        axD.annotate(f"{tn['lead']:+.2f} µs", (tn["f"], tn["lead"]), xytext=(6, 8), textcoords="offset points",
+                     color=FG, fontsize=BASE_FONT - 2)
+    axD.axhline(0, color=GRID, lw=1.4)
+    _freq_axis(axD, flo, fhi)
+    if P.get("ylim_time"):
+        axD.set_ylim(*P["ylim_time"])
+    else:
+        okd = np.isfinite(res["lead_s"]) & (f >= max(P["fmin"], 200.0))
+        v_ = res["lead_s"][okd] if okd.sum() > 5 else res["lead_s"][np.isfinite(res["lead_s"])]
+        if len(v_):
+            lo_, hi_ = np.percentile(v_, [2, 98])
+            pad = max(1.0, 0.5 * (hi_ - lo_))
+            axD.set_ylim(min(lo_, 0) - pad, max(hi_, 0) + pad)
+    axD.legend(loc="upper right", fontsize=BASE_FONT - 4, facecolor=BG, edgecolor=GRID, labelcolor=FG)
+    style(axD, "Time lead R − L against frequency  (positive = R leads)", "frequency (Hz)", "µs")
+
+    # E: tracking angle (or, for an out-of-phase track, the time lead) against radius, coloured by frequency
+    band = (f >= P["fmin"]) & (f <= P["fmax"])
+    inv = res.get("inverted", False)
+    yv = res["lead"] if inv else res["ang"]
+    ys = res["lead_s"] if inv else res["ang_s"]
+    mk = band & np.isfinite(yv)
+    if mk.any():
+        from matplotlib.colors import LogNorm
+        sc = axE.scatter(res["rad"][mk], yv[mk], c=f[mk], cmap="plasma", s=9,
+                         norm=LogNorm(vmin=max(P["fmin"], 1.0), vmax=P["fmax"]), alpha=0.85)
+        cb = fig.colorbar(sc, ax=axE, pad=0.01)
+        cb.set_label("frequency (Hz)", color=SUB)
+        cb.ax.yaxis.set_tick_params(color=SUB, labelcolor=SUB)
+        ok = band & np.isfinite(ys)
+        axE.plot(res["rad"][ok], ys[ok], color=FG, lw=1.4, alpha=0.8)
+    axE.axhline(0, color=GRID, lw=1.4)
+    rr = res["rad"]
+    axE.set_xlim(min(rr.min(), rr.max()) - 1.0, max(rr.min(), rr.max()) + 1.0)
+    if inv:
+        if P.get("ylim_time"):
+            axE.set_ylim(*P["ylim_time"])
+        style(axE, f"Time lead against groove radius, {P['fmin']:g}–{P['fmax']:g} Hz (out-of-phase track, R inverted: "
+                   "this is not a horizontal tracking angle; each radius is measured at a different frequency)",
+              "groove radius (mm)", "µs")
+    else:
+        if P.get("ylim_track"):
+            axE.set_ylim(*P["ylim_track"])
+        style(axE, f"Tracking angle from the time lead against groove radius, {P['fmin']:g}–{P['fmax']:g} Hz "
+                   "(positive = R leads; each radius is measured at a different frequency)",
+              "groove radius (mm)", "degrees")
+
+    cs = {"off": "no delay compensation", "static": f"known static offset {P['static_offset_us']:+.2f} µs removed",
+          "fit": "delay fitted from the data" + (" with a constant phase" if P["sw_const"] else "")}[res["mode"]]
+    rec = P.get("record_name")
+    fig.suptitle(f"{fname}   ·   frequency sweep\n" + (f"{rec} · " if rec and rec != CUSTOM_RECORD else "")
+                 + f"{P['rpm']:.2f} rpm · r {P['r_outer']:g} → {P['r_inner']:g} mm · "
+                 + ("R inverted (out of phase) · " if res.get("inverted") else "")
+                 + f"window {res['nseg']} samples · {cs} · contact width {P['contact_width_um']:g} µm",
+                 fontsize=BASE_FONT, color=FG, y=0.975)
+    fig.text(0.01, 0.01, f"{APP_NAME} · {SCRIPT_NAME} app.py REV{REV}", fontsize=BASE_FONT - 4, color=SUB)
+    return fig
+
+
+def csv_sweep(res):
+    cols = [("time_s", res["t"]), ("radius_mm", res["rad"]), ("freq_hz", res["f"]), ("phase_deg", res["ph"]),
+            ("lead_us", res["lead"]), ("phase_comp_deg", res["ph_c"]), ("lead_comp_us", res["lead_c"]),
+            ("level_R_minus_L_db", res["lev"]), ("signal_match", res["match"]), ("prominence_db", res["prom"]),
+            ("angle_deg", res["ang"]), ("is_constant_tone", res["tone"].astype(float))]
+    out = io.StringIO()
+    out.write(",".join(c for c, _ in cols) + "\n")
+    for i in range(len(res["t"])):
+        out.write(",".join(f"{v[i]:.6g}" for _, v in cols) + "\n")
+    return out.getvalue().encode()
+
+
 # ---------------------------------------------------------------- UI
+SWEEP_GUIDE = """
+**What the app does.** The frequency is read from the signal itself, frame by frame (170 ms at 8192 samples),
+so a constant lead-in tone such as 1 kHz, a log or linear sweep, and any gaps are all handled without
+you entering a sweep law. For each frame only the fundamental is measured (the band around the tone),
+so harmonics and tracking distortion cannot disturb the phase.
+
+**Out-of-phase tracks (vertical modulation).** R and L are then in antiphase. With *R polarity* on
+Auto-detect (or Inverted) the app turns R round first, so what remains is the delay between the channels. The
+tracking-angle model is for lateral modulation, so for such a track the plot shows the time lead instead of an angle.
+
+**Radius.** The groove radius at the start and end of the track, and the file times that belong to them
+(sidebar, *Record*), are used for the radius of every frame and for the tracking angle. Include the lead-in
+tone in that time span if it lies on the record. Each radius is measured at a different frequency.
+
+**Phase plot.** Phase R − L against frequency, positive = R leads. A pure time delay makes the phase grow in
+proportion to frequency: phase = 360 · f · delay (5 µs gives 1.8° at 1 kHz, 14.4° at 8 kHz, 36° at 20 kHz). That
+is a straight line through the origin on a linear axis; the frequency axis here is logarithmic, so it curves
+upward. The orange diamond is the constant lead-in tone.
+
+**Time-lead plot.** Lead = phase / (360 · f), so the rise with frequency is divided out. A true delay is a
+horizontal line. A fixed phase error
+(electronics, cartridge, cut) instead gives a lead that falls as 1/f.
+
+**Delay compensation.** Subtracts 360 · f · delay from the phase. After removing the right delay a pure delay
+leaves a flat line at 0°. If you also fit a constant phase, a flat line at some other value is a fixed
+phase error. The fit is robust and ignores the constant tone frames. The ± values are formal and
+too optimistic, since neighbouring frames are not independent.
+
+**Limits.** Below about 250 Hz a few µs is only a fraction of a degree, so the lead is noisy there (use a long
+window). Above a few kHz the groove wavelength approaches the stylus contact width, and channel
+differences in the cartridge grow, so the timing is less trustworthy. The tracking-angle plot uses the
+*Delay band* from the Advanced settings.
+"""
+
+
+def render_sweep(res, P, up):
+    st.subheader(f"{up.name}  ·  {SCRIPT_NAME} REV{REV}  ·  frequency sweep")
+    st.caption(f"{res['fs']} Hz, {res['duration']:.1f} s, window {res['nseg']} samples "
+               f"({1000 * res['nseg'] / res['fs']:.0f} ms), {len(res['t'])} frames accepted, "
+               f"{int(res['tone'].sum())} of them in constant tones"
+               + (f"; {res['n_dropped']} frames that did not follow the frequency track were removed." if res["n_dropped"] else "."))
+    if res.get("inverted"):
+        st.info("Out-of-phase track: R is about 180° from L, so R was inverted before the analysis and only the "
+                "delay is measured. The time lead is shown against radius; it is not a horizontal tracking angle.")
+    tn = res["tones"][0] if res["tones"] else None
+    fit, tab = res["fit"], {r_["f"]: r_ for r_ in res["table"]}
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric(f"Lead-in tone {tn['f']:.0f} Hz" if tn else "Lead-in tone",
+              f"{tn['lead']:+.2f} µs" if tn else "none found",
+              f"{tn['phase']:+.2f}°" if tn else None, delta_color="off")
+    if fit:
+        c2.metric("Fitted delay", f"{fit['tau_us']:+.3f} µs", f"± {fit['sd_tau_us']:.3f} (formal)", delta_color="off")
+        c3.metric("Constant phase", f"{fit['phi0']:+.2f}°" if fit["with_const"] else "not fitted")
+        c4.metric("Fit residual", f"{fit['rms_deg']:.2f}°", f"{fit['n']} frames", delta_color="off")
+    else:
+        bnd = (~res["tone"]) & (res["f"] >= P["sw_fit_lo"]) & (res["f"] <= P["sw_fit_hi"])
+        c2.metric(f"Median lead {P['sw_fit_lo']:g}–{P['sw_fit_hi']:g} Hz",
+                  f"{np.median(res['lead'][bnd]):+.2f} µs" if bnd.any() else "n/a")
+        c3.metric("Phase at 1 kHz (sweep)", f"{tab[1000]['phase']:+.2f}°" if 1000 in tab else "n/a")
+        c4.metric("Frames", f"{len(res['t'])}")
+    if fit and fit["rms_deg"] > 2.0:
+        st.warning(f"The phase does not follow a straight line against frequency in the fit band "
+                   f"(residual {fit['rms_deg']:.1f}°). The L/R difference is then not a plain delay. "
+                   "Try a narrower fit band, or tick the constant phase offset.")
+    swm = ~res["tone"]
+    if swm.sum() > 3:
+        dd = np.abs(np.diff(res["f"][swm])) / res["f"][swm][1:]
+        ok = np.diff(res["t"][swm]) < 2.5 * res["hop_s"]
+        if ok.any() and 2 * np.median(dd[ok]) > 0.06:
+            st.warning(f"The sweep moves about {200 * np.median(dd[ok]):.0f} % within one window. Use a shorter "
+                       "window, or the result is smeared.")
+
+    fig = make_fig_sweep(res, P, up.name)
+    st.pyplot(fig)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, facecolor=fig.get_facecolor())
+    plt.close("all")
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Sweep by octave (median over the frames in the band)**")
+        st.table([{"band (Hz)": r_["f"], "frames": r_["n"], "phase (deg)": f"{r_['phase']:+.2f}",
+                   "lead (µs)": f"{r_['lead']:+.2f}",
+                   **({"phase after delay removal (deg)": f"{r_['phase_c']:+.2f}"} if res["mode"] != "off" else {}),
+                   "radius (mm)": f"{r_['radius']:.1f}"} for r_ in res["table"]])
+    with right:
+        if res["tones"]:
+            st.markdown("**Constant tones found**")
+            st.table([{"frequency (Hz)": f"{x['f']:.1f}", "file time (s)": f"{x['t0']:.1f}–{x['t1']:.1f}",
+                       "frames": x["n"], "lead (µs)": f"{x['lead']:+.3f}", "scatter (µs)": f"{x['lead_sd']:.3f}",
+                       "phase (deg)": f"{x['phase']:+.2f}", "radius (mm)": f"{x['radius']:.1f}"}
+                      for x in res["tones"]])
+        else:
+            st.caption("No constant lead-in tone was found. A tone is recognised when the frequency stays "
+                       "within 0.8 % for at least 10 frames.")
+    d1, d2 = st.columns(2)
+    stem = os.path.splitext(up.name)[0]
+    d1.download_button("Plot (PNG)", buf.getvalue(), f"{stem}_sweep.png", "image/png")
+    d2.download_button("Per-frame data (CSV)", csv_sweep(res), f"{stem}_sweep.csv", "text/csv")
+    st.caption(f"{APP_NAME} · {SCRIPT_NAME} app.py REV{REV}")
+    del res, fig, buf
+    gc.collect()
+
+
 def main():
     st.set_page_config(page_title=APP_NAME, layout="wide")
     st.title(APP_NAME)
@@ -625,15 +1150,21 @@ def main():
         return (a, b) if b > a else None
 
     with st.sidebar:
+        mode = st.radio("Analysis mode", ["Tone, music or noise", "Frequency sweep"],
+                        help="Tone, music or noise: block-wise analysis as before. Frequency sweep: the "
+                             "frequency is tracked from the signal itself (a constant lead-in tone such as "
+                             "1 kHz is found automatically) and phase and time lead are shown against frequency.")
+        sweep = mode == "Frequency sweep"
         st.header("Record")
         rpm_choice = st.selectbox("Speed", ["33.33 rpm", "45 rpm", "78 rpm", "custom"])
         rpm = {"33.33 rpm": 100 / 3, "45 rpm": 45.0, "78 rpm": 78.26}.get(rpm_choice)
         if rpm is None:
             rpm = st.number_input("rpm", 10.0, 120.0, 33.33, 0.01)
-        record_name = st.selectbox("Record / track", list(RECORD_PRESETS) + [CUSTOM_RECORD],
+        presets = SWEEP_PRESETS if sweep else RECORD_PRESETS
+        record_name = st.selectbox("Record / track", list(presets) + [CUSTOM_RECORD],
                                    help="Sets the groove radius at the start and end of the track. "
                                         "Pick Custom to enter your own. The values stay editable.")
-        r0, r1 = RECORD_PRESETS.get(record_name, (144.0, 64.0))
+        r0, r1 = presets.get(record_name, (144.0, 64.0))
         r_outer = st.number_input("Groove radius at outer time (mm)", 30.0, 160.0, r0, 0.5,
                                   key=f"r_outer_{record_name}")
         r_inner = st.number_input("Groove radius at inner time (mm)", 30.0, 160.0, r1, 0.5,
@@ -642,7 +1173,7 @@ def main():
         t_inner = st.number_input("File time at inner radius (s)  [0 = end of analysed span]",
                                   0.0, 100000.0, 0.0, 1.0)
         st.header("Analysis")
-        block = st.number_input("Block length (s)", 2.0, 120.0, 10.0, 1.0)
+        block = 10.0 if sweep else st.number_input("Block length (s)", 2.0, 120.0, 10.0, 1.0)
         start = st.number_input("Analyse from (s)", 0.0, 100000.0, 0.0, 1.0)
         end = st.number_input("Analyse to (s)  [0 = end of file]", 0.0, 100000.0, 0.0, 1.0)
         contact_w = st.number_input("Contact width across groove (µm)", 5.0, 80.0, 25.0, 0.5,
@@ -670,6 +1201,51 @@ def main():
             max_lag = st.number_input("Maximum delay searched (µs)", 20.0, 1000.0, 100.0, 10.0,
                                       help="Keep this below half a period of a test tone "
                                            "(500 µs at 1 kHz, 159 µs at 3.15 kHz).")
+        sw = dict(sw_flo=30.0, sw_fhi=20000.0, sw_nseg=8192, sw_comp="off", sw_fit_lo=500.0, sw_fit_hi=8000.0,
+                  sw_const=False, sw_smooth=7, sw_prom=20.0, sw_match=0.90, sw_band=0.03, sw_pol="auto")
+        if sweep:
+            st.header("Sweep settings")
+            sw["sw_flo"] = st.number_input("Lowest frequency tracked (Hz)", 10.0, 1000.0, 30.0, 5.0)
+            sw["sw_fhi"] = st.number_input("Highest frequency tracked (Hz)", 1000.0, 24000.0, 20000.0, 500.0)
+            sw["sw_nseg"] = st.selectbox("Analysis window (samples)", [2048, 4096, 8192, 16384, 32768], index=2,
+                                         help="Longer windows resolve low frequencies better, shorter ones "
+                                              "follow a fast sweep better. 8192 is 170 ms at 48 kHz.")
+            pol_label = st.radio("R polarity", ["Auto-detect", "Normal (in phase)", "Inverted (out-of-phase track)"],
+                                 help="A track with vertical modulation (such as track 4 of the TRS-1007) has R "
+                                      "and L in antiphase: about 180 degrees apart. 'Inverted' turns R round "
+                                      "before the analysis so that only the delay is measured. Auto-detect "
+                                      "decides from the phase at 250-2000 Hz.")
+            sw["sw_pol"] = {"Auto-detect": "auto", "Normal (in phase)": "normal",
+                            "Inverted (out-of-phase track)": "inverted"}[pol_label]
+            comp_label = st.radio("Delay compensation (phase slope)",
+                                  ["Off", "Remove the known static offset", "Fit the delay from the data"],
+                                  help="A time delay gives a phase that grows in proportion to frequency. "
+                                       "This option subtracts that slope so that only the part that is NOT a "
+                                       "plain delay remains. 'Known static offset' uses the value in the "
+                                       "sidebar. 'Fit' finds the delay from the data in the band below.")
+            sw["sw_comp"] = {"Off": "off", "Remove the known static offset": "static",
+                             "Fit the delay from the data": "fit"}[comp_label]
+            sw["sw_fit_lo"] = st.number_input("Delay fit band low (Hz)", 50.0, 10000.0, 500.0, 50.0,
+                                              disabled=sw["sw_comp"] != "fit")
+            sw["sw_fit_hi"] = st.number_input("Delay fit band high (Hz)", 500.0, 20000.0, 8000.0, 500.0,
+                                              disabled=sw["sw_comp"] != "fit")
+            sw["sw_const"] = st.checkbox("Also fit a constant phase offset", value=False,
+                                         disabled=sw["sw_comp"] != "fit",
+                                         help="Fits phase = constant + 360 · f · delay. A flat compensated curve "
+                                              "at 0° means a pure delay; flat at some other value means a fixed "
+                                              "phase error (it shows up as a lead that falls as 1/f).")
+            sw["sw_smooth"] = st.slider("Smoothing (frames)", 1, 31, 7, 2,
+                                        help="Running median over this many neighbouring frames for the lines. "
+                                             "The raw frames are drawn faint behind.")
+            with st.expander("Sweep quality gates"):
+                sw["sw_prom"] = st.number_input("Minimum peak prominence (dB)", 3.0, 60.0, 20.0, 1.0,
+                                                help="How far the tracked tone must stand above the rest of "
+                                                     "the spectrum in that frame.")
+                sw["sw_match"] = st.slider("Minimum signal match", 0.30, 0.999, 0.90, 0.01,
+                                           help="Share of the energy around the tone that agrees between L and R.")
+                sw["sw_band"] = st.number_input("Band around the tone (fraction of its frequency)", 0.005, 0.20,
+                                                0.03, 0.005, format="%.3f",
+                                                help="Widened automatically when the sweep moves fast.")
         st.header("Tonearm geometry (optional)")
         use_arm = st.checkbox("Overlay arm geometry and fit")
         eff_len = st.number_input("Effective length (mm)", 150.0, 400.0, 239.39, 0.01)
@@ -735,7 +1311,7 @@ def main():
              fit_arm=bool(use_arm and fit_arm_on), fit_offset=bool(fit_offset), fit_plausible=bool(fit_plausible),
              fit_free=tuple({"Overhang (pivot to spindle)": "overhang", "Offset angle": "angle",
                              "Effective length": "length"}[x] for x in fit_free_sel),
-             ylim_track=ylim_track, ylim_time=ylim_time, ylim_phase=ylim_phase)
+             ylim_track=ylim_track, ylim_time=ylim_time, ylim_phase=ylim_phase, **sw)
 
     up = st.file_uploader("Stereo recording of a MONO record (WAV or FLAC)", type=["wav", "flac"])
     with st.expander("Method and limits"):
@@ -770,6 +1346,10 @@ def main():
             "negative, tick *Reverse geometry sign*. A very small angle gives a very small delay: "
             "5° at r = 100 mm is only about 6 µs.")
 
+    if sweep:
+        with st.expander("Sweep mode: how to read it"):
+            st.markdown(SWEEP_GUIDE)
+
     if up is None:
         st.info("Upload a stereo recording of a mono record, enter the groove radius at the "
                 "start and end of the analysed span, and press Analyse.")
@@ -785,7 +1365,7 @@ def main():
             shutil.copyfileobj(up, fh, length=8 * 1024 * 1024)
             tmp = fh.name
         bar = st.progress(0.0, text="Analysing")
-        res = analyse(tmp, P, bar)
+        res = analyse_sweep(tmp, P, bar) if sweep else analyse(tmp, P, bar)
         bar.empty()
     except Exception as e:                                  # noqa: BLE001
         st.error(f"Analysis failed: {e}")
@@ -793,6 +1373,10 @@ def main():
     finally:
         if tmp and os.path.exists(tmp):
             os.remove(tmp)
+
+    if sweep:
+        render_sweep(res, P, up)
+        return
 
     S = summarise(res, P)
     st.subheader(f"{up.name}  ·  {SCRIPT_NAME} REV{REV}")
@@ -847,9 +1431,10 @@ def main():
                       {"parameter": "Overhang (mm)", "fitted": f"{af['L'] - af['D']:.2f}", "± (1σ)": ""},
                       {"parameter": "Offset angle (°)", "fitted": f"{af['beta']:.2f}",
                        "± (1σ)": f"{sd['angle']:.2f}" if "angle" in sd else "fixed"},
-                      {"parameter": "Static offset (µs)", "fitted": f"{af['offset_us']:.2f}", "± (1σ)": ""}])
+                      {"parameter": "Static offset (µs)", "fitted": f"{af['offset_us']:.2f}",
+                       "± (1σ)": f"{sd['offset']:.2f}" if "offset" in sd else "fixed"}])
             st.write(f"Null radii: {', '.join(f'{x:.1f}' for x in af['nulls']) or 'none'} mm · "
-                     f"residual rms {af['rms_us']:.2f} µs (manual values: {af['rms0_us']:.2f} µs) · "
+                     f"residual rms {af['rms_deg']:.2f}° (start values: {af['rms0_deg']:.2f}°) · "
                      f"{af['n']} blocks.")
             notes = []
             if len(af["nulls"]) != 2:
