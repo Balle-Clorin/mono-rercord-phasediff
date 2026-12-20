@@ -69,44 +69,99 @@ RECORD_PRESETS = {                       # name: (outer radius mm, inner radius 
     "Sperling 1 kHz": (146.0, 57.5),
     "ClearAudio Trackability 3150 Hz": (127.0, 69.0),
 }
-# Theoretical horizontal tracking error of the tonearm (manufacturer's table): groove radius (mm), error (deg),
+# Theoretical horizontal tracking error of the tonearm (SME V, manufacturer's table): groove radius (mm), error (deg),
 # positive = beyond the outer null.  Editable in the sidebar.
-THEORY_DEFAULT = """111, -0.54
-112, -0.50
-113, -0.45
-114, -0.40
-115, -0.34
-116, -0.29
-117, -0.23
-118, -0.18
-119, -0.12
-120, -0.06
-121, 0.00
-122, 0.06
-123, 0.12
-124, 0.19
-125, 0.25
-126, 0.32
-127, 0.39
-128, 0.46
-129, 0.52
-130, 0.60
-131, 0.67
-132, 0.74
-133, 0.81
-134, 0.89
-135, 0.96
-136, 1.04
-137, 1.12
-138, 1.20
-139, 1.27
-140, 1.35
-141, 1.43
-142, 1.52
-143, 1.60
-144, 1.68
-145, 1.77
-146, 1.85"""
+THEORY_DEFAULT = """57.5, 1.2615
+58, 1.1671
+59, 0.9868
+60, 0.8173
+61, 0.6579
+62, 0.5083
+63, 0.3678
+64, 0.2360
+65, 0.1126
+66, -0.0029
+67, -0.1109
+68, -0.2117
+69, -0.3056
+70, -0.3929
+71, -0.4740
+72, -0.5490
+73, -0.6183
+74, -0.6821
+75, -0.7406
+76, -0.7940
+77, -0.8426
+78, -0.8864
+79, -0.9258
+80, -0.9609
+81, -0.9918
+82, -1.0186
+83, -1.0417
+84, -1.0610
+85, -1.0767
+86, -1.0889
+87, -1.0979
+88, -1.1035
+89, -1.1061
+90, -1.1057
+91, -1.1023
+92, -1.0961
+93, -1.0872
+94, -1.0757
+95, -1.0616
+96, -1.0450
+97, -1.0260
+98, -1.0047
+99, -0.9811
+100, -0.9553
+101, -0.9274
+102, -0.8974
+103, -0.8654
+104, -0.8315
+105, -0.7956
+106, -0.7579
+107, -0.7184
+108, -0.6772
+109, -0.6342
+110, -0.5896
+111, -0.5434
+112, -0.4956
+113, -0.4462
+114, -0.3954
+115, -0.3431
+116, -0.2893
+117, -0.2342
+118, -0.1777
+119, -0.1199
+120, -0.0608
+121, -0.0004
+122, 0.0612
+123, 0.1240
+124, 0.1880
+125, 0.2531
+126, 0.3194
+127, 0.3868
+128, 0.4553
+129, 0.5248
+130, 0.5954
+131, 0.6670
+132, 0.7396
+133, 0.8132
+134, 0.8877
+135, 0.9632
+136, 1.0396
+137, 1.1169
+138, 1.1951
+139, 1.2742
+140, 1.3541
+141, 1.4349
+142, 1.5165
+143, 1.5989
+144, 1.6821
+145, 1.7661
+146, 1.8509
+146.5, 1.8935"""
 
 
 def parse_theory(text):
@@ -641,12 +696,16 @@ def make_fig(res, P, fname):
         j = int(np.nanargmax(rad))
         axt.text(rad[j], tes[j], lab, color=FG, fontsize=BASE_FONT - 3,
                  va="bottom", ha="right")
+    T_ = P.get("theory")
+    if T_ is not None:
+        axt.plot(T_[0], T_[1], color="#7CFC00", lw=1.6, ls=":", label="Manufacturer table (theory)")
     if P["use_arm"]:
         rr = np.linspace(P["r_inner"], P["r_outer"], 200)
         axt.plot(rr, geo_error(rr, P, "sme"), color=GREEN, lw=1.6, ls="--",
                  label=f"Optimal, {SME_V['name']} ({SME_V['eff_length']:g} / {SME_V['pivot_spindle']:g} / {SME_V['offset_angle']:g}°)")
         axt.plot(rr, geo_error(rr, P), color=ORANGE, lw=1.6,
                  label=f"{'Fitted' if fitted else 'Manual'} ({P['eff_length']:.2f} / {P['pivot_spindle']:.2f} / {P['offset_angle']:.2f}°)")
+    if P["use_arm"] or T_ is not None:
         axt.legend(loc="lower right", fontsize=BASE_FONT - 4, facecolor=BG, edgecolor=GRID,
                    labelcolor=FG, framealpha=0.9)
     axt.axhline(0, color=GRID, lw=1.4)
@@ -1112,7 +1171,11 @@ def make_fig_sweep(res, P, fname):
     if T_ is not None:
         rg = np.linspace(max(rr.min(), T_[0][0]), min(rr.max(), T_[0][-1]), 50) if rr.max() >= T_[0][0] and rr.min() <= T_[0][-1] else []
         if len(rg):
-            axE.plot(rg, np.interp(rg, T_[0], T_[1]), color="#7CFC00", lw=1.6, ls="--", label="manufacturer table (theory)")
+            if P.get("theory_opt") is not None:
+                To = P["theory_opt"]
+                axE.plot(rg, np.interp(rg, To[0], To[1]), color=SUB, lw=1.2, ls=":", label=f"optimal, {SME_V['name']}")
+            axE.plot(rg, np.interp(rg, T_[0], T_[1]), color="#7CFC00", lw=1.6, ls="--",
+                     label=f"theory: {P.get('theory_label') or 'table'}")
             axE.legend(loc="best", fontsize=BASE_FONT - 3, facecolor=BG, edgecolor=GRID, labelcolor=FG)
     axE.set_xlim(min(rr.min(), rr.max()) - 1.0, max(rr.min(), rr.max()) + 1.0)
     if P.get("ylim_track"):
@@ -1132,7 +1195,8 @@ def make_fig_sweep(res, P, fname):
     axH.text(0.0, 0.84, (f"{rec} · " if rec and rec != CUSTOM_RECORD else "")
              + f"{P['rpm']:.2f} rpm · r {P['r_outer']:g} → {P['r_inner']:g} mm", fontsize=BASE_FONT - 1, color=SUB, va="top")
     axH.text(0.0, 0.74, ("R inverted (out of phase) · " if res.get("inverted") else "")
-             + f"window {res['nseg']} samples · {cs} · contact width {P['contact_width_um']:g} µm",
+             + f"window {res['nseg']} samples · {cs} · contact width {P['contact_width_um']:g} µm"
+             + (f" · theory from {P['theory_label']}" if P.get("theory") is not None and P.get("theory_label") else ""),
              fontsize=BASE_FONT - 1, color=SUB, va="top")
     tr = res.get("trim")
     axH.text(0.0, 0.64, f"{res['fs']} Hz · {res['duration']:.1f} s · {len(res['t'])} frames accepted, "
@@ -1344,6 +1408,13 @@ def main():
                                            "(500 µs at 1 kHz, 159 µs at 3.15 kHz).")
         sw = dict(sw_flo=30.0, sw_fhi=20000.0, sw_nseg=8192, sw_comp="off", sw_fit_lo=500.0, sw_fit_hi=8000.0,
                   sw_const=False, sw_smooth=7, sw_prom=20.0, sw_match=0.90, sw_band=0.03, sw_pol="auto")
+        with st.expander("Theoretical tracking error (manufacturer's table)"):
+            th_on = st.checkbox("Show and compare with the table", value=True,
+                                help="In sweep mode the table is only used when 'Overlay arm geometry and fit' "
+                                     "under Tonearm geometry is off; with it on, the theory comes from the arm geometry.")
+            th_txt = st.text_area("Groove radius (mm), tracking error (deg) · one pair per line · positive = "
+                                  "beyond the outer null (SME V by default)", THEORY_DEFAULT, height=200)
+            sw["theory"] = parse_theory(th_txt) if th_on else None
         if sweep:
             st.header("Sweep settings")
             sw["sw_flo"] = st.number_input("Lowest frequency tracked (Hz)", 10.0, 1000.0, 30.0, 5.0)
@@ -1386,11 +1457,6 @@ def main():
                                              "the track length, unless you set the times in the sidebar.")
             sw["sw_len"] = st.number_input("Track length from the start of the pilot tone (s)", 5.0, 600.0, 60.0, 1.0,
                                            disabled=not sw["sw_trim"])
-            with st.expander("Theoretical tracking error (manufacturer's table)"):
-                th_on = st.checkbox("Compare with the table", value=True)
-                th_txt = st.text_area("Groove radius (mm), tracking error (deg) · one pair per line · positive = "
-                                      "beyond the outer null", THEORY_DEFAULT, height=200)
-                sw["theory"] = parse_theory(th_txt) if th_on else None
             with st.expander("Sweep quality gates"):
                 sw["sw_prom"] = st.number_input("Minimum peak prominence (dB)", 3.0, 60.0, 20.0, 1.0,
                                                 help="How far the tracked tone must stand above the rest of "
@@ -1466,6 +1532,13 @@ def main():
              fit_free=tuple({"Overhang (pivot to spindle)": "overhang", "Offset angle": "angle",
                              "Effective length": "length"}[x] for x in fit_free_sel),
              ylim_track=ylim_track, ylim_time=ylim_time, ylim_phase=ylim_phase, **sw)
+    if sweep and use_arm:     # sweep mode: the theory is the tonearm geometry set in the sidebar, not the static table
+        rg_ = np.arange(40.0, 160.01, 0.25)
+        P["theory"] = (rg_, geo_error(rg_, P))
+        P["theory_label"] = f"manual arm geometry (L={eff_len:g} / P2S={p2s:.2f} / β={beta:g}°)"
+        P["theory_opt"] = (rg_, geo_error(rg_, P, "sme"))
+    else:
+        P["theory_label"] = "manufacturer table" if P.get("theory") is not None else ""
 
     up = st.file_uploader("Stereo recording of a MONO record (WAV or FLAC)", type=["wav", "flac"])
     with st.expander("Method and limits"):
