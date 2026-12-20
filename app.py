@@ -69,6 +69,69 @@ RECORD_PRESETS = {                       # name: (outer radius mm, inner radius 
     "Sperling 1 kHz": (146.0, 57.5),
     "ClearAudio Trackability 3150 Hz": (127.0, 69.0),
 }
+# Theoretical horizontal tracking error of the tonearm (manufacturer's table): groove radius (mm), error (deg),
+# positive = beyond the outer null.  Editable in the sidebar.
+THEORY_DEFAULT = """111, -0.54
+112, -0.50
+113, -0.45
+114, -0.40
+115, -0.34
+116, -0.29
+117, -0.23
+118, -0.18
+119, -0.12
+120, -0.06
+121, 0.00
+122, 0.06
+123, 0.12
+124, 0.19
+125, 0.25
+126, 0.32
+127, 0.39
+128, 0.46
+129, 0.52
+130, 0.60
+131, 0.67
+132, 0.74
+133, 0.81
+134, 0.89
+135, 0.96
+136, 1.04
+137, 1.12
+138, 1.20
+139, 1.27
+140, 1.35
+141, 1.43
+142, 1.52
+143, 1.60
+144, 1.68
+145, 1.77
+146, 1.85"""
+
+
+def parse_theory(text):
+    """'radius, error' lines -> (radius array, error array) sorted by radius, or None."""
+    rows = []
+    for ln in (text or "").replace(";", ",").replace("\t", ",").splitlines():
+        p_ = [x.strip().replace("(", "-").replace(")", "") for x in ln.replace(" ", ",").split(",") if x.strip()]
+        if len(p_) >= 2:
+            try:
+                rows.append((float(p_[0]), float(p_[1])))
+            except ValueError:
+                pass
+    if len(rows) < 2:
+        return None
+    rows.sort()
+    return np.array([r_[0] for r_ in rows]), np.array([r_[1] for r_ in rows])
+
+
+def theory_at(r, T):
+    """Theoretical tracking error (deg) at radius r (mm) by linear interpolation; NaN outside the table."""
+    if T is None or not np.isfinite(r) or r < T[0][0] or r > T[0][-1]:
+        return float("nan")
+    return float(np.interp(r, T[0], T[1]))
+
+
 SWEEP_PRESETS = {                        # frequency sweep tracks: name: (outer radius mm, inner radius mm)
     "ClearAudio TRS-1007, track 3: 1 kHz pilot + sweep 20 Hz - 20 kHz (in phase)": (132.0, 127.0),
     "ClearAudio TRS-1007, track 4: 1 kHz pilot + sweep 20 Hz - 20 kHz (out of phase)": (126.0, 120.5),
@@ -782,8 +845,21 @@ def analyse_sweep(path, P, progress=None):
     a = a[keep]
     if len(a) < 10:
         raise ValueError("Too few usable frames after removing frames that do not follow the frequency track.")
-    t, f, ph0, match, lev, prom, rmsd = (a[:, i] for i in range(7))
     hop_s = hop / fs
+
+    # automatic trim: the track starts where the 1 kHz pilot tone is first detected and lasts a set time
+    trim = None
+    if P.get("sw_trim", True):
+        runs0 = find_tone_runs(a[:, 0], a[:, 1], hop_s)
+        pil = [r_ for r_ in runs0 if 800.0 <= np.median(a[r_[0]:r_[1] + 1, 1]) <= 1250.0] or runs0[:1]
+        if pil:
+            t_start = float(a[pil[0][0], 0])
+            t_end = t_start + float(P.get("sw_len", 60.0))
+            sel = (a[:, 0] >= t_start) & (a[:, 0] <= t_end)
+            if sel.sum() >= 10:
+                trim = (t_start, min(t_end, i1 / fs), int((~sel).sum()))
+                a = a[sel]
+    t, f, ph0, match, lev, prom, rmsd = (a[:, i] for i in range(7))
 
     # constant-frequency lead-in tones
     tone = np.zeros(len(t), dtype=bool)
@@ -827,8 +903,8 @@ def analyse_sweep(path, P, progress=None):
     lead_c = ph_c / (360.0 * f) * 1e6
 
     # radius and tracking angle (same model as the block mode)
-    t0 = P["t_outer"]
-    t1 = P["t_inner"] if P["t_inner"] > 0 else i1 / fs
+    t0 = P["t_outer"] if (P["t_outer"] > 0 or trim is None) else trim[0]
+    t1 = P["t_inner"] if P["t_inner"] > 0 else (trim[1] if trim else i1 / fs)
     rad = P["r_outer"] + (P["r_inner"] - P["r_outer"]) * (t - t0) / (t1 - t0)
     v = 2 * np.pi * rad * 1e-3 * P["rpm"] / 60
     if fit:   # HTA error that corresponds to the fitted delay, at the median radius of the fit frames
@@ -871,7 +947,7 @@ def analyse_sweep(path, P, progress=None):
                 match=match, prom=prom, rad=rad, ang=ang, tone=tone, tones=tones, fit=fit, tau_c=tau_c,
                 tau0=tau0 * 1e6, table=table, mode=mode, t1=t1, hop_s=hop_s, nseg=nseg,
                 ph_s=sm(ph), lead_s=sm(lead), ph_c_s=sm(ph_c), lead_c_s=sm(lead_c), lev_s=sm(lev), ang_s=sm(ang),
-                n_fit=int(fit_band.sum()), n_dropped=n_dropped, inverted=inverted)
+                n_fit=int(fit_band.sum()), n_dropped=n_dropped, inverted=inverted, trim=trim)
 
 
 def _freq_axis(x, lo, hi):
@@ -996,6 +1072,12 @@ def make_fig_sweep(res, P, fname):
         axE.plot(res["rad"][ok], ys[ok], color=FG, lw=1.4, alpha=0.8)
     axE.axhline(0, color=GRID, lw=1.4)
     rr = res["rad"]
+    T_ = P.get("theory")
+    if T_ is not None:
+        rg = np.linspace(max(rr.min(), T_[0][0]), min(rr.max(), T_[0][-1]), 50) if rr.max() >= T_[0][0] and rr.min() <= T_[0][-1] else []
+        if len(rg):
+            axE.plot(rg, np.interp(rg, T_[0], T_[1]), color="#7CFC00", lw=1.6, ls="--", label="manufacturer table (theory)")
+            axE.legend(loc="best", fontsize=BASE_FONT - 3, facecolor=BG, edgecolor=GRID, labelcolor=FG)
     axE.set_xlim(min(rr.min(), rr.max()) - 1.0, max(rr.min(), rr.max()) + 1.0)
     if P.get("ylim_track"):
         axE.set_ylim(*P["ylim_track"])
@@ -1069,30 +1151,47 @@ def render_sweep(res, P, up):
     st.caption(f"{res['fs']} Hz, {res['duration']:.1f} s, window {res['nseg']} samples "
                f"({1000 * res['nseg'] / res['fs']:.0f} ms), {len(res['t'])} frames accepted, "
                f"{int(res['tone'].sum())} of them in constant tones"
-               + (f"; {res['n_dropped']} frames that did not follow the frequency track were removed." if res["n_dropped"] else "."))
+               + (f"; {res['n_dropped']} frames that did not follow the frequency track were removed." if res["n_dropped"] else ".")
+               + (f" Trimmed to {res['trim'][0]:.1f}–{res['trim'][1]:.1f} s (pilot tone start to track length)."
+                  if res.get("trim") else ""))
     if res.get("inverted"):
         st.info("Out-of-phase track: R is about 180° from L, so R was inverted before the analysis and only the "
                 "delay is measured. The HTA error is calculated from that delay in the same way as for an in-phase track.")
     tn = res["tones"][0] if res["tones"] else None
     fit, tab = res["fit"], {r_["f"]: r_ for r_ in res["table"]}
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric(f"Lead-in tone {tn['f']:.0f} Hz" if tn else "Lead-in tone",
-              f"{tn['lead']:+.2f} µs" if tn else "none found",
-              (f"{tn['phase']:+.2f}° · HTA {tn['ang']:+.2f}°" if np.isfinite(tn["ang"]) else f"{tn['phase']:+.2f}°")
-              if tn else None, delta_color="off")
+    T = P.get("theory")
+    ang_of = lambda tau, r_: (lambda q_: float(np.degrees(np.arcsin(q_))) if abs(q_) <= 1.0 else float("nan"))(
+        (tau - P["static_offset_us"]) * 1e-6 * (2 * np.pi * r_ * 1e-3 * P["rpm"] / 60) / (P["contact_width_um"] * 1e-6))
+
+    def card(title, ang, radius, small):
+        th = theory_at(radius, T)
+        big = f"{ang:+.2f}°" if np.isfinite(ang) else "n/a"
+        dev = (f"theory {th:+.2f}° · <b>deviation {ang - th:+.2f}°</b>"
+               if np.isfinite(th) and np.isfinite(ang) else ("theory: radius outside the table" if T else ""))
+        return (f"<div style='line-height:1.25'><div style='font-size:0.85rem;opacity:0.8'>{title}</div>"
+                f"<div style='font-size:2.9rem;font-weight:600'>{big}</div>"
+                f"<div style='font-size:1.05rem'>{dev}</div>"
+                f"<div style='font-size:0.8rem;opacity:0.7'>{small}</div></div>")
+
+    c1, c2, c3, c4 = st.columns([1.3, 1.3, 0.7, 0.7])
     if fit:
-        c2.metric("Fitted delay", f"{fit['tau_us']:+.3f} µs",
-                  f"± {fit['sd_tau_us']:.3f} (formal)"
-                  + (f" · HTA {fit['ang']:+.2f}° at {fit['radius']:.1f} mm" if np.isfinite(fit["ang"]) else ""),
-                  delta_color="off")
+        c1.markdown(card(f"HTA error · fitted delay · {fit['radius']:.1f} mm", fit["ang"], fit["radius"],
+                         f"delay {fit['tau_us']:+.3f} µs ± {fit['sd_tau_us']:.3f} (formal)"), unsafe_allow_html=True)
         c3.metric("Constant phase", f"{fit['phi0']:+.2f}°" if fit["with_const"] else "not fitted")
         c4.metric("Fit residual", f"{fit['rms_deg']:.2f}°", f"{fit['n']} frames", delta_color="off")
     else:
         bnd = (~res["tone"]) & (res["f"] >= P["sw_fit_lo"]) & (res["f"] <= P["sw_fit_hi"])
-        c2.metric(f"Median lead {P['sw_fit_lo']:g}–{P['sw_fit_hi']:g} Hz",
-                  f"{np.median(res['lead'][bnd]):+.2f} µs" if bnd.any() else "n/a")
+        if bnd.any():
+            tau_m, r_m = float(np.median(res["lead"][bnd])), float(np.median(res["rad"][bnd]))
+            c1.markdown(card(f"HTA error · median {P['sw_fit_lo']:g}–{P['sw_fit_hi']:g} Hz · {r_m:.1f} mm",
+                             ang_of(tau_m, r_m), r_m, f"median delay {tau_m:+.3f} µs"), unsafe_allow_html=True)
         c3.metric("Phase at 1 kHz (sweep)", f"{tab[1000]['phase']:+.2f}°" if 1000 in tab else "n/a")
         c4.metric("Frames", f"{len(res['t'])}")
+    if tn:
+        c2.markdown(card(f"HTA error · lead-in tone {tn['f']:.0f} Hz · {tn['radius']:.1f} mm", tn["ang"], tn["radius"],
+                         f"delay {tn['lead']:+.2f} µs · phase {tn['phase']:+.2f}°"), unsafe_allow_html=True)
+    else:
+        c2.metric("Lead-in tone", "none found")
     if fit and fit["rms_deg"] > 2.0:
         st.warning(f"The phase does not follow a straight line against frequency in the fit band "
                    f"(residual {fit['rms_deg']:.1f}°). The L/R difference is then not a plain delay. "
@@ -1247,6 +1346,18 @@ def main():
             sw["sw_smooth"] = st.slider("Smoothing (frames)", 1, 31, 7, 2,
                                         help="Running median over this many neighbouring frames for the lines. "
                                              "The raw frames are drawn faint behind.")
+            sw["sw_trim"] = st.checkbox("Trim to the track automatically", value=True,
+                                        help="Ignores everything before the 1 kHz pilot tone is first detected "
+                                             "and everything later than the track length after that. The radius "
+                                             "is then counted from the start of the pilot tone to the end of "
+                                             "the track length, unless you set the times in the sidebar.")
+            sw["sw_len"] = st.number_input("Track length from the start of the pilot tone (s)", 5.0, 600.0, 60.0, 1.0,
+                                           disabled=not sw["sw_trim"])
+            with st.expander("Theoretical tracking error (manufacturer's table)"):
+                th_on = st.checkbox("Compare with the table", value=True)
+                th_txt = st.text_area("Groove radius (mm), tracking error (deg) · one pair per line · positive = "
+                                      "beyond the outer null", THEORY_DEFAULT, height=200)
+                sw["theory"] = parse_theory(th_txt) if th_on else None
             with st.expander("Sweep quality gates"):
                 sw["sw_prom"] = st.number_input("Minimum peak prominence (dB)", 3.0, 60.0, 20.0, 1.0,
                                                 help="How far the tracked tone must stand above the rest of "
