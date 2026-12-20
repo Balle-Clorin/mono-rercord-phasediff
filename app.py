@@ -1001,9 +1001,9 @@ def make_fig_sweep(res, P, fname):
     gs = fig.add_gridspec(4, 2, height_ratios=[3.1, 4.2, 4.2, 4.2], hspace=0.42, wspace=0.22,
                           top=0.985, bottom=0.05, left=0.07, right=0.97)
     axH = fig.add_subplot(gs[0, :])
-    axA, axB = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
-    axC, axD = fig.add_subplot(gs[2, 0]), fig.add_subplot(gs[2, 1])
-    axE = fig.add_subplot(gs[3, :])
+    axC, axD = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])      # phase, time lead
+    axE = fig.add_subplot(gs[2, :])                                       # angle against radius
+    axA, axB = fig.add_subplot(gs[3, 0]), fig.add_subplot(gs[3, 1])      # tracked frequency, level
 
     def style(x, title, xl, yl):
         x.set_title(title, loc="left", fontsize=BASE_FONT, color=FG)
