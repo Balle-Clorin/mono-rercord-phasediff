@@ -851,7 +851,8 @@ def analyse_sweep(path, P, progress=None):
         sl = slice(i_, j_ + 1)
         tones.append(dict(t0=float(t[i_]), t1=float(t[j_]), f=float(np.median(f[sl])), n=j_ - i_ + 1,
                           phase=float(np.median(ph[sl])), lead=float(np.median(lead[sl])),
-                          lead_sd=float(np.std(lead[sl])), radius=float(np.mean(rad[sl]))))
+                          lead_sd=float(np.std(lead[sl])), radius=float(np.mean(rad[sl])),
+                          ang=float(np.median(ang[sl])) if np.isfinite(ang[sl]).any() else float("nan")))
 
     # octave table from the sweep frames
     table = []
@@ -860,7 +861,8 @@ def analyse_sweep(path, P, progress=None):
         if mk.sum() >= 2:
             table.append(dict(f=fc, n=int(mk.sum()), phase=float(np.median(ph[mk])), lead=float(np.median(lead[mk])),
                               phase_c=float(np.median(ph_c[mk])), lead_c=float(np.median(lead_c[mk])),
-                              radius=float(np.mean(rad[mk]))))
+                              radius=float(np.mean(rad[mk])),
+                              ang=float(np.nanmedian(ang[mk])) if np.isfinite(ang[mk]).any() else float("nan")))
     return dict(fs=fs, duration=nfr / fs, t=t, f=f, ph=ph, ph_c=ph_c, lead=lead, lead_c=lead_c, lev=lev,
                 match=match, prom=prom, rad=rad, ang=ang, tone=tone, tones=tones, fit=fit, tau_c=tau_c,
                 tau0=tau0 * 1e6, table=table, mode=mode, t1=t1, hop_s=hop_s, nseg=nseg,
@@ -1111,8 +1113,9 @@ def render_sweep(res, P, up):
     left, right = st.columns(2)
     with left:
         st.markdown("**Sweep by octave (median over the frames in the band)**")
+        hta = lambda v_: f"{v_:+.2f}" if np.isfinite(v_) else "n/a"
         st.table([{"band (Hz)": r_["f"], "frames": r_["n"], "phase (deg)": f"{r_['phase']:+.2f}",
-                   "lead (µs)": f"{r_['lead']:+.2f}",
+                   "lead (µs)": f"{r_['lead']:+.2f}", "HTA error (deg)": hta(r_["ang"]),
                    **({"phase after delay removal (deg)": f"{r_['phase_c']:+.2f}"} if res["mode"] != "off" else {}),
                    "radius (mm)": f"{r_['radius']:.1f}"} for r_ in res["table"]])
     with right:
@@ -1120,11 +1123,17 @@ def render_sweep(res, P, up):
             st.markdown("**Constant tones found**")
             st.table([{"frequency (Hz)": f"{x['f']:.1f}", "file time (s)": f"{x['t0']:.1f}–{x['t1']:.1f}",
                        "frames": x["n"], "lead (µs)": f"{x['lead']:+.3f}", "scatter (µs)": f"{x['lead_sd']:.3f}",
-                       "phase (deg)": f"{x['phase']:+.2f}", "radius (mm)": f"{x['radius']:.1f}"}
+                       "phase (deg)": f"{x['phase']:+.2f}", "HTA error (deg)": hta(x["ang"]),
+                       "radius (mm)": f"{x['radius']:.1f}"}
                       for x in res["tones"]])
         else:
             st.caption("No constant lead-in tone was found. A tone is recognised when the frequency stays "
                        "within 0.8 % for at least 10 frames.")
+    st.caption(f"HTA error: sin(error) = (lead − static offset {P['static_offset_us']:+.2f} µs) × groove speed / "
+               f"contact width {P['contact_width_um']:g} µm, at the radius shown; positive = R leads. "
+               + ("Not given for an out-of-phase track." if res.get("inverted") else
+                  "It assumes the whole delay is tracking geometry, so the bass octaves are noisy and the "
+                  "treble octaves include cartridge differences."))
     d1, d2 = st.columns(2)
     stem = os.path.splitext(up.name)[0]
     d1.download_button("Plot (PNG)", buf.getvalue(), f"{stem}_sweep.png", "image/png")
@@ -1176,9 +1185,9 @@ def main():
         block = 10.0 if sweep else st.number_input("Block length (s)", 2.0, 120.0, 10.0, 1.0)
         start = st.number_input("Analyse from (s)", 0.0, 100000.0, 0.0, 1.0)
         end = st.number_input("Analyse to (s)  [0 = end of file]", 0.0, 100000.0, 0.0, 1.0)
-        contact_w = st.number_input("Contact width across groove (µm)", 5.0, 80.0, 25.0, 0.5,
+        contact_w = st.number_input("Contact width across groove (µm)", 5.0, 80.0, 20.0, 0.5,
                                     help="Distance between the two groove-wall contact points. "
-                                         "About 25 µm for a 0.7 mil tip in a 90° groove.")
+                                         "Default 20 µm (about 25 µm for a 0.7 mil tip in a 90° groove).")
         static_off = st.number_input("Known static channel offset (µs, positive = R leads)",
                                      -50.0, 50.0, 0.0, 0.1,
                                      help="E.g. measured with a loopback test. Subtracted before "
@@ -1219,6 +1228,7 @@ def main():
                             "Inverted (out-of-phase track)": "inverted"}[pol_label]
             comp_label = st.radio("Delay compensation (phase slope)",
                                   ["Off", "Remove the known static offset", "Fit the delay from the data"],
+                                  index=2,
                                   help="A time delay gives a phase that grows in proportion to frequency. "
                                        "This option subtracts that slope so that only the part that is NOT a "
                                        "plain delay remains. 'Known static offset' uses the value in the "
@@ -1328,7 +1338,7 @@ def main():
             "match or a large uncertainty are skipped. A single tone is unambiguous only within half a "
             "period (±500 µs at 1 kHz); tones above about 5 kHz are not reliable.\n\n"
             "**Tracking error (experimental model).** The two groove-wall contact points are "
-            "about 25 µm apart across the stylus. A horizontal tracking error d rotates that axis "
+            "about 20 µm apart across the stylus (the default; set in the sidebar). A horizontal tracking error d rotates that axis "
             "and shifts the contact points by w·sin d along the groove, so the channels read "
             "the same modulation w·sin d / v apart in time (v = groove speed at that radius). "
             "The angle shown is sin d = time · v / w. It assumes that all of the L/R "
