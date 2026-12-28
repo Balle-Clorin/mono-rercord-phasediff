@@ -53,6 +53,7 @@ import io
 import os
 import shutil
 import tempfile
+import textwrap
 
 import matplotlib
 matplotlib.use("Agg")
@@ -507,6 +508,15 @@ def summarise(res, P):
 
 
 # ---------------------------------------------------------------- plotting
+def show_fig(fig):
+    """Show the figure at exactly the page width. The figure is rendered at its own size (no
+    'tight' bounding box, which made the page wider than the screen when a header line was long)
+    and the browser scales the picture to the column."""
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=110, facecolor=fig.get_facecolor())
+    st.image(buf.getvalue(), use_container_width=True)
+
+
 def make_fig(res, P, fname):
     fitted = bool(res.get("arm_fit"))
     P = eff_params(res, P)
@@ -620,6 +630,7 @@ def make_fig(res, P, fname):
                + (f" · angle offset {P['angle_offset_deg']:+.2f}°" if P.get("angle_offset_deg") else "")
                if P["use_arm"] else ""))
     desc = desc.replace(" · arm L=", "\narm L=")
+    desc = "\n".join(textwrap.fill(x_, 120, break_long_words=False) for x_ in desc.split("\n"))
     fig.suptitle(f"{fname}\n{desc}", fontsize=BASE_FONT, color=FG, y=0.985)
     fig.text(0.01, 0.01, f"{APP_NAME} · {SCRIPT_NAME} app.py REV{REV}",
              fontsize=BASE_FONT - 4, color=SUB)
@@ -1091,12 +1102,15 @@ def make_fig_sweep(res, P, fname):
     axH.text(0.0, 0.97, f"{fname}  ·  frequency sweep", fontsize=BASE_FONT + 4, color=FG, fontweight="bold", va="top")
     axH.text(0.0, 0.84, (f"{rec} · " if rec and rec != CUSTOM_RECORD else "")
              + f"{P['rpm']:.2f} rpm · r {P['r_outer']:g} → {P['r_inner']:g} mm", fontsize=BASE_FONT - 1, color=SUB, va="top")
-    axH.text(0.0, 0.74, ("R inverted (out of phase) · " if res.get("inverted") else "")
+    _l2 = textwrap.fill(("R inverted (out of phase) · " if res.get("inverted") else "")
              + f"window {res['nseg']} samples · {cs} · contact width {P['contact_width_um']:g} µm"
              + (f" · theory from {P['theory_label']}" if P.get("theory") is not None and P.get("theory_label") else ""),
+             165, break_long_words=False)
+    _theory_wrapped = "\n" in _l2
+    axH.text(0.0, 0.74, _l2,
              fontsize=BASE_FONT - 1, color=SUB, va="top")
     tr = res.get("trim")
-    axH.text(0.0, 0.64, f"{res['fs']} Hz · {res['duration']:.1f} s · {len(res['t'])} frames accepted, "
+    axH.text(0.0, 0.64 - 0.075 * (1 if _theory_wrapped else 0), f"{res['fs']} Hz · {res['duration']:.1f} s · {len(res['t'])} frames accepted, "
              f"{int(res['tone'].sum())} in constant tones"
              + (f" · trimmed to {tr[0]:.1f}–{tr[1]:.1f} s" if tr else ""),
              fontsize=BASE_FONT - 2, color=SUB, va="top")
@@ -1199,7 +1213,7 @@ def render_sweep(res, P, up):
                        "window, or the result is smeared.")
 
     fig = make_fig_sweep(res, P, up.name)
-    st.pyplot(fig)
+    show_fig(fig)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=150, facecolor=fig.get_facecolor())
     plt.close("all")
@@ -1530,7 +1544,7 @@ def main():
         c4.metric("Phase @ 1 kHz", f"{ph1k[0][1]:+.2f}°" if ph1k else "n/a (no signal there)")
 
     fig = make_fig(res, P, up.name)
-    st.pyplot(fig)
+    show_fig(fig)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=150, facecolor=fig.get_facecolor())
     plt.close("all")
