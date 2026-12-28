@@ -246,12 +246,13 @@ def geo_error(r_mm, P, arm="manual"):
     sign = -1.0 if P.get("flip_geo") else 1.0
     if arm == "sme":
         return sign * arm_geometry(r_mm, SME_V["eff_length"], SME_V["pivot_spindle"], SME_V["offset_angle"])[0]
-    return sign * arm_geometry(r_mm, P["eff_length"], P["pivot_spindle"], P["offset_angle"])[0]
+    return (sign * arm_geometry(r_mm, P["eff_length"], P["pivot_spindle"], P["offset_angle"])[0]
+            + float(P.get("angle_offset_deg", 0.0)))
 
 
-def geo_err_params(r_mm, L, D, beta, flip=False):
-    """Geometric tracking error (deg, sign as geo_error) for explicit arm parameters."""
-    return (-1.0 if flip else 1.0) * arm_geometry(r_mm, L, D, beta)[0]
+def geo_err_params(r_mm, L, D, beta, flip=False, dang=0.0):
+    """Geometric tracking error (deg, sign as geo_error) for explicit arm parameters, plus a constant angle offset."""
+    return (-1.0 if flip else 1.0) * arm_geometry(r_mm, L, D, beta)[0] + dang
 
 
 NULL_WINDOWS = ((55.0, 90.0), (100.0, 145.0))      # plausible inner / outer null radii (mm)
@@ -266,24 +267,28 @@ def closed_nulls(L, D, beta_deg):
     return L * np.sin(b) - np.sqrt(disc), L * np.sin(b) + np.sqrt(disc)
 
 
-def fit_arm(rad, lead_us, P, free=("overhang", "angle"), fit_offset=True, plausible=True):
+def fit_arm(rad, lead_us, P, free=("overhang", "angle"), fit_offset=True, plausible=True, fit_dang=False):
     """Fit arm geometry to the measured tracking angle IN DEGREES (the plotted quantity).
     measured angle = asin((lead - c0) * v / w),  model = geometric error E(r; L, D, beta).
     free: any of 'overhang' (pivot to spindle D), 'angle' (offset angle), 'length' (effective length).
     The contact width w is taken from the settings and stays fixed. c0 is the static offset in us
     (fitted when fit_offset, otherwise the value given). Residuals are squared (least squares).
-    Returns dict(L, D, beta, offset_us, rms_deg, rms0_deg, sd, n, nulls, edge, plausible) or None."""
+    fit_dang: also fit a constant angle offset dang (deg), the sum of cartridge and record HTA error, added to
+    the geometric curve.  It is degenerate with the offset angle (a different offset angle shifts the whole curve
+    by a constant), so the caller must not free both.
+    Returns dict(L, D, beta, offset_us, dang, rms_deg, rms0_deg, sd, n, nulls, edge, plausible) or None."""
     from scipy.optimize import least_squares
     rad, lead_us = np.asarray(rad, float), np.asarray(lead_us, float)
     ok = np.isfinite(rad) & np.isfinite(lead_us)
-    if ok.sum() < 6 or (not free and not fit_offset):
+    if ok.sum() < 6 or (not free and not fit_offset and not fit_dang):
         return None
     r, y = rad[ok], lead_us[ok]
     v = 2 * np.pi * r * 1e-3 * P["rpm"] / 60
     w = P["contact_width_um"] * 1e-6
     flip = bool(P.get("flip_geo"))
     L0, D0, B0, static0 = P["eff_length"], P["pivot_spindle"], P["offset_angle"], P["static_offset_us"]
-    geo = lambda rr, L, D, B: geo_err_params(rr, L, D, B, flip)
+    dang0 = float(P.get("angle_offset_deg", 0.0))
+    geo = lambda rr, L, D, B, dg=0.0: geo_err_params(rr, L, D, B, flip, dg)
 
     def unpack(x):
         i, L, D, B = 0, L0, D0, B0
@@ -295,7 +300,10 @@ def fit_arm(rad, lead_us, P, free=("overhang", "angle"), fit_offset=True, plausi
             D = D0 - (L0 - L)
         if "angle" in free:
             B = x[i]; i += 1
-        return L, D, B, (x[i] if fit_offset else static0)
+        dg = dang0
+        if fit_dang:
+            dg = x[i]; i += 1
+        return L, D, B, (x[i] if fit_offset else static0), dg
 
     def meas_deg(c0):
         return np.degrees(np.arcsin(np.clip((y - c0) * 1e-6 * v / w, -1.0, 1.0)))
@@ -311,8 +319,8 @@ def fit_arm(rad, lead_us, P, free=("overhang", "angle"), fit_offset=True, plausi
         return 0.05 * (max(0, a1 - n1) + max(0, n1 - b1) + max(0, a2 - n2) + max(0, n2 - b2))   # deg per mm
 
     def resid(x):
-        L, D, B, c0 = unpack(x)
-        return np.append(meas_deg(c0) - geo(r, L, D, B), penalty(L, D, B))
+        L, D, B, c0, dg = unpack(x)
+        return np.append(meas_deg(c0) - geo(r, L, D, B, dg), penalty(L, D, B))
 
     names = [f for f in ("length", "overhang", "angle") if f in free]
     lo, hi, base = [], [], []
@@ -322,6 +330,8 @@ def fit_arm(rad, lead_us, P, free=("overhang", "angle"), fit_offset=True, plausi
         lo.append(0.0); hi.append(45.0); base.append(L0 - D0)
     if "angle" in free:
         lo.append(5.0); hi.append(45.0); base.append(B0)
+    if fit_dang:
+        lo.append(-15.0); hi.append(15.0); base.append(dang0)
     if fit_offset:
         lo.append(-30.0); hi.append(30.0); base.append(static0)
     starts = []
@@ -350,17 +360,18 @@ def fit_arm(rad, lead_us, P, free=("overhang", "angle"), fit_offset=True, plausi
                 best = sol
     if best is None:
         return None
-    L, D, B, c0 = unpack(best.x)
+    L, D, B, c0, dg = unpack(best.x)
     rms = float(np.sqrt(np.mean(best.fun[:-1] ** 2)))
     r0 = resid(np.array(base))[:-1]
-    pn = names + (["offset"] if fit_offset else [])
+    pn = names + (["dang"] if fit_dang else []) + (["offset"] if fit_offset else [])
     try:
         cov = rms ** 2 * np.linalg.inv(best.jac[:-1].T @ best.jac[:-1])
         sd = {n_: float(np.sqrt(max(cov[i, i], 0.0))) for i, n_ in enumerate(pn)}
     except np.linalg.LinAlgError:
         sd = {n_: float("nan") for n_ in pn}
     edge = [n_ for n_, xv, l, h in zip(pn, best.x, lo, hi) if abs(xv - l) < 1e-3 or abs(xv - h) < 1e-3]
-    return dict(L=float(L), D=float(D), beta=float(B), offset_us=float(c0), rms_deg=rms, sd=sd,
+    return dict(L=float(L), D=float(D), beta=float(B), offset_us=float(c0), dang=float(dg), fit_dang=bool(fit_dang),
+                rms_deg=rms, sd=sd,
                 rms0_deg=float(np.sqrt(np.mean(r0 ** 2))), n=int(ok.sum()), edge=edge,
                 nulls=list(closed_nulls(L, D, B) or ()), plausible=bool(plausible))
 
@@ -426,10 +437,10 @@ def analyse(path, P, progress=None):
     if P["use_arm"] and P.get("fit_arm"):
         arm_fit = fit_arm([r_["radius_mm"] for r_ in rows], [r_["time_lead_us"] for r_ in rows], P,
                           P.get("fit_free", ("overhang", "angle")), P.get("fit_offset", True),
-                          P.get("fit_plausible", True))
+                          P.get("fit_plausible", True), P.get("fit_dang", False))
         if arm_fit:
             Pf = {**P, "eff_length": arm_fit["L"], "pivot_spindle": arm_fit["D"],
-                  "offset_angle": arm_fit["beta"]}
+                  "offset_angle": arm_fit["beta"], "angle_offset_deg": arm_fit["dang"]}
             if P.get("fit_offset", True):
                 Pf["static_offset_us"] = arm_fit["offset_us"]
             for r_ in rows:
@@ -455,7 +466,8 @@ def eff_params(res, P):
     f = res.get("arm_fit")
     if not f:
         return P
-    Pf = {**P, "eff_length": f["L"], "pivot_spindle": f["D"], "offset_angle": f["beta"]}
+    Pf = {**P, "eff_length": f["L"], "pivot_spindle": f["D"], "offset_angle": f["beta"],
+          "angle_offset_deg": f["dang"]}
     if P.get("fit_offset", True):
         Pf["static_offset_us"] = f["offset_us"]
     return Pf
@@ -583,7 +595,11 @@ def make_fig(res, P, fname):
         axt.plot(rr, geo_error(rr, P, "sme"), color=GREEN, lw=1.6, ls="--",
                  label=f"Optimal, {SME_V['name']} ({SME_V['eff_length']:g} / {SME_V['pivot_spindle']:g} / {SME_V['offset_angle']:g}°)")
         axt.plot(rr, geo_error(rr, P), color=ORANGE, lw=1.6,
-                 label=f"{'Fitted' if fitted else 'Manual'} ({P['eff_length']:.2f} / {P['pivot_spindle']:.2f} / {P['offset_angle']:.2f}°)")
+                 label=f"{'Fitted' if fitted else 'Manual'} ({P['eff_length']:.2f} / {P['pivot_spindle']:.2f} / {P['offset_angle']:.2f}°)"
+                       + (f" {P['angle_offset_deg']:+.2f}° offset" if P.get("angle_offset_deg") else ""))
+        if P.get("angle_offset_deg"):
+            axt.plot(rr, geo_error(rr, {**P, "angle_offset_deg": 0.0}), color=ORANGE, lw=1.4, ls=":",
+                     label=f"same geometry without the {P['angle_offset_deg']:+.2f}° offset")
     if P["use_arm"]:
         axt.legend(loc="lower right", fontsize=BASE_FONT - 4, facecolor=BG, edgecolor=GRID,
                    labelcolor=FG, framealpha=0.9)
@@ -601,8 +617,10 @@ def make_fig(res, P, fname):
             + f"{P['fmin']:g}–{P['fmax']:g} Hz · "
             + f"contact width {P['contact_width_um']:g} µm"
             + (f" · arm L={P['eff_length']:.2f} P2S={P['pivot_spindle']:.2f} β={P['offset_angle']:.2f}°"
+               + (f" · angle offset {P['angle_offset_deg']:+.2f}°" if P.get("angle_offset_deg") else "")
                if P["use_arm"] else ""))
-    fig.suptitle(f"{fname}\n{desc}", fontsize=BASE_FONT, color=FG, y=0.975)
+    desc = desc.replace(" · arm L=", "\narm L=")
+    fig.suptitle(f"{fname}\n{desc}", fontsize=BASE_FONT, color=FG, y=0.985)
     fig.text(0.01, 0.01, f"{APP_NAME} · {SCRIPT_NAME} app.py REV{REV}",
              fontsize=BASE_FONT - 4, color=SUB)
     return fig
@@ -1379,6 +1397,17 @@ def main():
                                       "is fitted too and applied to the measured curve, which lets the "
                                       "geometry drift (on the Ellington it moved the outer null from 122 to "
                                       "100 mm). Tick it only if the record has a real fixed offset.")
+        ang_off = st.number_input("Constant angle offset (deg)", -15.0, 15.0, 0.0, 0.05,
+                                  help="A fixed number of degrees added to the theoretical curve at every radius: "
+                                       "the sum of the cartridge's alignment error and the record's own HTA error "
+                                       "(positive = R leads). It has the same effect on the curve as changing the "
+                                       "offset angle. Leave at 0 unless you know it, or tick the fit below.")
+        fit_dang = st.checkbox("Also fit the constant angle offset", value=False, disabled=not (use_arm and fit_arm_on),
+                               help="Fits one angle that is the same at every radius (cartridge plus record HTA "
+                                    "error). It cannot be told apart from the offset angle, so 'Offset angle' is "
+                                    "then left out of the parameters to fit. The static offset (a fixed time, "
+                                    "growing with radius in degrees) can be fitted at the same time; the two "
+                                    "have different shapes.")
         fit_plausible = st.checkbox("Keep the null points realistic (55–90 and 100–145 mm)", value=True,
                                     disabled=not (use_arm and fit_arm_on),
                                     help="A pivoted arm has two nulls inside the record. Without this the fit "
@@ -1401,14 +1430,17 @@ def main():
              silence_db=silence_db, max_lag_us=max_lag, max_sigma_us=max_sigma, amp_exp=amp_exp, use_arm=use_arm,
              eff_length=eff_len, pivot_spindle=p2s, offset_angle=beta, flip_geo=flip_geo,
              fit_arm=bool(use_arm and fit_arm_on), fit_offset=bool(fit_offset), fit_plausible=bool(fit_plausible),
+             angle_offset_deg=float(ang_off), fit_dang=bool(use_arm and fit_arm_on and fit_dang),
              fit_free=tuple({"Overhang (pivot to spindle)": "overhang", "Offset angle": "angle",
-                             "Effective length": "length"}[x] for x in fit_free_sel),
+                             "Effective length": "length"}[x] for x in fit_free_sel
+                            if not (fit_dang and x == "Offset angle")),
              ylim_track=ylim_track, ylim_time=ylim_time, ylim_phase=ylim_phase, **sw)
     if sweep:     # sweep mode: the theory is the SME V curve, or the manual arm geometry when the overlay is on
         rg_ = np.arange(40.0, 160.01, 0.25)
         if use_arm:
             P["theory"] = (rg_, geo_error(rg_, P))
-            P["theory_label"] = f"manual arm geometry (L={eff_len:g} / P2S={p2s:.2f} / β={beta:g}°)"
+            P["theory_label"] = (f"manual arm geometry (L={eff_len:g} / P2S={p2s:.2f} / β={beta:g}°"
+                                  + (f", offset {ang_off:+g}°" if ang_off else "") + ")")
             P["theory_opt"] = (rg_, geo_error(rg_, P, "sme"))
         else:
             P["theory"] = (rg_, geo_error(rg_, P, "sme"))
@@ -1530,7 +1562,9 @@ def main():
                       {"parameter": "Offset angle (°)", "fitted": f"{af['beta']:.2f}",
                        "± (1σ)": f"{sd['angle']:.2f}" if "angle" in sd else "fixed"},
                       {"parameter": "Static offset (µs)", "fitted": f"{af['offset_us']:.2f}",
-                       "± (1σ)": f"{sd['offset']:.2f}" if "offset" in sd else "fixed"}])
+                       "± (1σ)": f"{sd['offset']:.2f}" if "offset" in sd else "fixed"},
+                      {"parameter": "Constant angle offset (°)", "fitted": f"{af['dang']:+.2f}",
+                       "± (1σ)": f"{sd['dang']:.2f}" if "dang" in sd else "fixed"}])
             st.write(f"Null radii: {', '.join(f'{x:.1f}' for x in af['nulls']) or 'none'} mm · "
                      f"residual rms {af['rms_deg']:.2f}° (start values: {af['rms0_deg']:.2f}°) · "
                      f"{af['n']} blocks.")
