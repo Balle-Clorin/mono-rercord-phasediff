@@ -41,11 +41,12 @@ time (v = groove speed at that radius).  Hence sin(d) = lead * v / w.
 Sign: the geometric error is drawn with the textbook sign (positive beyond the outer
 null, negative between the nulls, positive inside the inner null) and a positive
 error is taken to mean R leads.  That coupling was set from measured data, it is
-not derived from first principles: the geometry fit's k must come out positive.
-If it is negative, tick "Reverse geometry sign" (left-hand arm, swapped wiring).
+not derived from first principles: if the measured curve runs opposite to the theoretical one,
+tick "Reverse geometry sign" (left-hand arm, swapped wiring).
 Radius vs time is taken as linear between the two radii you enter (constant
-groove pitch).  Optional: the tonearm geometry curve is overlaid and
-measured = offset + k * geometric is fitted.
+groove pitch).  Optional: the tonearm geometry curve is overlaid and, on request, its geometry
+parameters are fitted to the measured tracking angle (contact width and static offset stay as set in the sidebar
+unless "Also fit the static offset" is ticked).
 """
 import gc
 import io
@@ -490,14 +491,6 @@ def summarise(res, P):
             if np.isfinite(te[j]):
                 S["table"].append((rad[j], te[j], rows[j].get("track_err_geo_deg", np.nan),
                                    rows[j].get("track_err_sme_deg", np.nan)))
-    if P["use_arm"] and good.sum() > 2:
-        gd = np.array([r["track_err_geo_deg"] for r in rows])
-        w = P["contact_width_um"] * 1e-6
-        pred = w * np.sin(np.radians(gd)) / (2 * np.pi * rad * 1e-3 * P["rpm"] / 60) * 1e6
-        A = np.stack([np.ones(good.sum()), pred[good]], 1)
-        (c0, k), *_ = np.linalg.lstsq(A, dly[good], rcond=None)
-        S["fit"] = (float(c0), float(k), float(k * P["contact_width_um"]),
-                    float((dly[good] - A @ np.array([c0, k])).std()))
     return S
 
 
@@ -1369,7 +1362,7 @@ def main():
                            "spindle is the effective length minus the overhang, and that the "
                            "offset angle is right.")
         flip_geo = st.checkbox("Reverse geometry sign",
-                               help="Tick if the fitted scale k comes out negative "
+                               help="Tick if the measured curve runs opposite to the theoretical one "
                                     "(left-hand arm, swapped channel wiring).")
         fit_arm_on = st.checkbox(
             "Fit the manual curve to the data", disabled=not use_arm,
@@ -1443,17 +1436,17 @@ def main():
             "the same modulation w·sin d / v apart in time (v = groove speed at that radius). "
             "The angle shown is sin d = time · v / w. It assumes that all of the L/R "
             "time difference comes from tracking geometry. Azimuth error, cartridge and "
-            "electronic differences, and your sound card add to it. The fitted offset shows the "
-            "part that does not follow the arm geometry, and a fitted scale far from 1 means the "
-            "model or the contact width is wrong.\n\n"
+            "electronic differences, and your sound card add to it. The contact width and the "
+            "static offset are the values set in the sidebar; they are not fitted unless you tick "
+            "*Also fit the static offset*.\n\n"
             "**Radius vs time** is assumed linear between the two radii you enter (constant groove "
             "pitch). Real records vary the pitch with the programme, so the radius can be off by a "
             "millimetre or two.\n\n"
             "**Geometry sign.** The tracking error is drawn with the textbook sign (positive beyond "
             "the outer null, negative between the nulls, positive inside the inner null), and a "
             "positive error is taken to mean R leads. This coupling was set from measured data and "
-            "is not derived from first principles. The fitted scale k should be positive; if it is "
-            "negative, tick *Reverse geometry sign*. A very small angle gives a very small delay: "
+            "is not derived from first principles. If the measured curve runs opposite to the "
+            "theoretical one, tick *Reverse geometry sign*. A very small angle gives a very small delay: "
             "5° at r = 100 mm is only about 6 µs.")
 
     if sweep:
@@ -1525,11 +1518,6 @@ def main():
                 row[f"{SME_V['name']} optimal (deg)"] = f"{sme_:+.2f}"
             tab.append(row)
         st.table(tab)
-        if "fit" in S:
-            c0, k, weff, rms = S["fit"]
-            st.write(f"Fit: measured = offset + k · geometric. Offset **{c0:+.2f} µs**, "
-                     f"k **{k:.2f}** (effective contact width {weff:.1f} µm), "
-                     f"residual rms {rms:.2f} µs.")
         af = res.get("arm_fit")
         if af:
             sd = af["sd"]
