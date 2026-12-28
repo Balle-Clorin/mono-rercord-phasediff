@@ -48,6 +48,7 @@ groove pitch).  Optional: the tonearm geometry curve is overlaid and, on request
 parameters are fitted to the measured tracking angle (contact width and static offset stay as set in the sidebar
 unless "Also fit the static offset" is ticked).
 """
+import base64
 import gc
 import io
 import os
@@ -514,7 +515,10 @@ def show_fig(fig):
     and the browser scales the picture to the column."""
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=110, facecolor=fig.get_facecolor())
-    st.image(buf.getvalue(), use_container_width=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    # plain HTML so the width rule works in every Streamlit version (st.image changed its width options)
+    st.markdown(f'<img src="data:image/png;base64,{b64}" '
+                'style="width:100%;max-width:100%;height:auto;display:block;">', unsafe_allow_html=True)
 
 
 def make_fig(res, P, fname):
